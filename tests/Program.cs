@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using System.Security.Cryptography;
 using SuperDepot;
 
 const string manifest = "{\"type\":\"lua-library\",\"luaDir\":\"src/lua\"}";
@@ -56,7 +57,9 @@ Check(Depot.Validate(bad, "wrong").Errors.Single().Code == "DIGEST_MISMATCH", "d
 var store = new Store();
 Check(!(await Depot.PublishAsync(store, "key", bad)).IsValid && store.Events == "", "no upload");
 Check((await Depot.PublishAsync(store, "key", valid)).IsValid && store.Events == "UI" &&
-    store.Package.SequenceEqual(valid), "publish full package before index");
+    PackageCodec.IsHighRatio(store.Package) &&
+    string.Equals(store.Digest, Convert.ToHexString(SHA256.HashData(store.Package)),
+        StringComparison.OrdinalIgnoreCase), "publish lzma package before index");
 var root = Directory.CreateDirectory(Path.Combine(Path.GetFullPath("."), Guid.NewGuid().ToString())).FullName;
 try
 {
@@ -76,6 +79,10 @@ try
     Check(!Depot.Import(valid, target).IsValid, "no overwrite");
 }
 finally { Directory.Delete(root, true); }
+
+await R2Tests.RunAsync((ok, name) => Check(ok, name));
+Check(CompressionProbe.SmallerThanDeflate(), "lzma smaller than deflate");
+Check(CompressionProbe.RejectsHugeDictionary(), "lzma dictionary capped");
 Console.WriteLine($"{passed} passed");
 
 class Store : IPackageStore

@@ -3,6 +3,7 @@
     <TargetFramework>net6.0</TargetFramework>
     <OutputType>Exe</OutputType>
     <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>Tests</AssemblyName>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../src/SuperDepot.csproj" />
