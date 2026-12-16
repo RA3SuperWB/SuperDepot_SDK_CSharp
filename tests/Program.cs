@@ -72,7 +72,7 @@ var root = Directory.CreateDirectory(Path.Combine(Path.GetFullPath("."), Guid.Ne
 try
 {
     string target = Path.Combine(root, "out");
-    Check(!(await Depot.DownloadAndImportAsync(store, "demo/score", "1.2.0", target, "wrong")).IsValid &&
+    Check(!(await Depot.DownloadAsync(store, "demo/score", "1.2.0", target, "wrong")).IsValid &&
         !Directory.Exists(target), "no writes on digest failure");
     Check(!Depot.Import(bad, target).IsValid && !Directory.Exists(target), "no writes on unsafe entry");
     File.WriteAllText(Path.Combine(root, "probe"), "");
@@ -85,6 +85,10 @@ try
         File.ReadAllText(Directory.GetFiles(target, "*", SearchOption.AllDirectories).Single())
             == "error('never execute')" && File.Exists(Path.Combine(target, "core/main.lua")), "selective import");
     Check(!Depot.Import(valid, target).IsValid, "no overwrite");
+    var full = Path.Combine(root, "full");
+    Check((await Depot.DownloadAsync(store, "demo/score", "1.2.0", full)).IsValid &&
+        File.Exists(Path.Combine(full, "superdepot.json")) &&
+        File.Exists(Path.Combine(full, "src/lua/core/main.lua")), "full download keeps package root");
 }
 finally { Directory.Delete(root, true); }
 

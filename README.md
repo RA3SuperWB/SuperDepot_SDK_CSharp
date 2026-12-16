@@ -33,13 +33,15 @@ var versions = await Depot.ListVersionsAsync(store, "demo/score");
 var registration = await Depot.GetRegistrationAsync(store, "demo/score");
 if (published.Succeeded)
 {
-    var result = await Depot.DownloadAndImportAsync(
-        store, "demo/score", published.Version!, "map/scripts/score");
+    // 按包根完整解压
+    await Depot.DownloadAsync(store, "demo/score", published.Version!, "packages/score");
+    // 只导入 luaDir 下的 .lua
+    await Depot.DownloadAndImportAsync(store, "demo/score", published.Version!, "map/scripts/score");
 }
 await Depot.UnregisterAsync(store, "demo/score"); // 默认保留历史版本
 ```
 
-`PublishPathAsync` 接受目录、ZIP 或 SDPK。目录自身就是包根。清单里的 `key` 与 `version` 必须和发布目标一致，不会从文件名补值。`GetRegistrationAsync` 区分已注册、未注册与查询失败。
+`PublishPathAsync` 接受目录、ZIP 或 SDPK。目录自身就是包根。清单里的 `key` 与 `version` 必须和发布目标一致，不会从文件名补值。`GetRegistrationAsync` 区分已注册、未注册与查询失败。`DownloadAsync` / `Extract` 保留完整包；`DownloadAndImportAsync` / `Import` 只写 Lua。
 
 ### Cloudflare R2（显式凭证）
 

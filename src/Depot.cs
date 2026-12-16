@@ -148,8 +148,28 @@ public static class Depot
         return UnregisterCoreAsync(store, key, token);
     }
 
-    public static async Task<ValidationResult> DownloadAndImportAsync(IObjectStore store, string key,
-        string version, string destination, string? sha256 = null, CancellationToken token = default)
+    /// <summary>Downloads a version and extracts every package-root file into a new directory.</summary>
+    public static Task<ValidationResult> DownloadAsync(IObjectStore store, string key, string version,
+        string destination, string? sha256 = null, CancellationToken token = default) =>
+        DownloadThenAsync(store, key, version, destination, sha256, luaOnly: false, token);
+
+    /// <summary>Downloads a version and imports only the Lua files under luaDir.</summary>
+    public static Task<ValidationResult> DownloadAndImportAsync(IObjectStore store, string key,
+        string version, string destination, string? sha256 = null, CancellationToken token = default) =>
+        DownloadThenAsync(store, key, version, destination, sha256, luaOnly: true, token);
+
+    /// <summary>Extracts every package-root file into a new directory.</summary>
+    public static ValidationResult Extract(byte[] package, string destination, string? sha256 = null,
+        string? key = null, string? version = null) =>
+        WritePackage(package, destination, sha256, key, version, luaOnly: false);
+
+    /// <summary>Imports only the Lua files under luaDir into a new directory.</summary>
+    public static ValidationResult Import(byte[] package, string destination, string? sha256 = null,
+        string? key = null, string? version = null) =>
+        WritePackage(package, destination, sha256, key, version, luaOnly: true);
+
+    static async Task<ValidationResult> DownloadThenAsync(IObjectStore store, string key, string version,
+        string destination, string? sha256, bool luaOnly, CancellationToken token)
     {
         if (store is null) throw new ArgumentNullException(nameof(store));
         if (!PackageIdentity.IsKey(key))
@@ -159,7 +179,7 @@ public static class Depot
 
         var index = await store.ReadAsync(PackageIdentity.IndexObject(key, version), token).ConfigureAwait(false);
         if (index.Status == ObjectReadStatus.Missing)
-            return FailValidation("INDEX_MISSING", "version", "没有该版本的索引，不能导入");
+            return FailValidation("INDEX_MISSING", "version", "没有该版本的索引，不能下载");
         if (index.Status != ObjectReadStatus.Found || !TryParseDigest(index.Bytes, out var digest))
             return FailValidation(index.Status == ObjectReadStatus.Failed ? "INDEX_READ_FAILED" : "INDEX_INVALID",
                 "version", index.Status == ObjectReadStatus.Failed
@@ -177,11 +197,11 @@ public static class Depot
         var actual = Convert.ToHexString(SHA256.HashData(package.Bytes));
         if (!actual.Equals(digest, StringComparison.OrdinalIgnoreCase))
             return FailValidation("DIGEST_MISMATCH", "version", "包的 SHA-256 与索引不符");
-        return Import(package.Bytes, destination, digest, key, version);
+        return WritePackage(package.Bytes, destination, digest, key, version, luaOnly);
     }
 
-    public static ValidationResult Import(byte[] package, string destination, string? sha256 = null,
-        string? key = null, string? version = null)
+    static ValidationResult WritePackage(byte[] package, string destination, string? sha256, string? key,
+        string? version, bool luaOnly)
     {
         var result = Inspect(package.ToArray(), sha256, key, version, out var info);
         if (!result.IsValid || info is null) return result;
@@ -200,7 +220,8 @@ public static class Depot
             var temp = Path.Combine(target.Parent.FullName, ".superdepot-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(temp);
             stage = temp;
-            foreach (var (path, bytes) in info.Lua)
+            var entries = luaOnly ? info.Lua : info.Files;
+            foreach (var (path, bytes) in entries)
             {
                 current = path;
                 var file = Path.GetFullPath(path, stage);
@@ -407,7 +428,12 @@ public static class Depot
         return Ok("已发布", digest, info.Version);
     }
 
-    sealed record ManifestInfo(string Key, string Version, string Type, Dictionary<string, byte[]> Lua);
+    sealed record ManifestInfo(
+        string Key,
+        string Version,
+        string Type,
+        Dictionary<string, byte[]> Files,
+        Dictionary<string, byte[]> Lua);
 
     static ValidationResult Inspect(byte[] package, string? digest, string? expectKey, string? expectVersion,
         out ManifestInfo? info)
@@ -515,7 +541,7 @@ public static class Depot
                     lua.Add(path[(dir.Length + 1)..], bytes);
             if (lua.Count == 0)
                 return FailValidation("LUA_DIR_EMPTY", dir, "指定目录内没有可导入的 Lua 文件");
-            info = new ManifestInfo(keyText, versionText, typeText, lua);
+            info = new ManifestInfo(keyText, versionText, typeText, files, lua);
             return new ValidationResult(Array.Empty<ValidationError>());
         }
         catch (JsonException e) { return FailValidation("INVALID_MANIFEST", ManifestName, e.Message); }

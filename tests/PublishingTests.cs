@@ -94,11 +94,12 @@ static class PublishingTests
         {
             var oldOut = Path.Combine(root, "old");
             var newOut = Path.Combine(root, "new");
-            check((await Depot.DownloadAndImportAsync(store, Key, Version, oldOut)).IsValid &&
-                  File.ReadAllText(Path.Combine(oldOut, "score/init.lua")) == "return 1\n",
+            check((await Depot.DownloadAsync(store, Key, Version, oldOut)).IsValid &&
+                  File.ReadAllText(Path.Combine(oldOut, "src/lua/score/init.lua")) == "return 1\n" &&
+                  File.Exists(Path.Combine(oldOut, "superdepot.json")),
                 "row3 download 1.2.0");
-            check((await Depot.DownloadAndImportAsync(store, Key, "1.2.1", newOut)).IsValid &&
-                  File.ReadAllText(Path.Combine(newOut, "score/init.lua")) == "return 9\n",
+            check((await Depot.DownloadAsync(store, Key, "1.2.1", newOut)).IsValid &&
+                  File.ReadAllText(Path.Combine(newOut, "src/lua/score/init.lua")) == "return 9\n",
                 "row3 download 1.2.1 independently");
         }
         finally { Directory.Delete(root, true); }
@@ -156,8 +157,19 @@ static class PublishingTests
             check(entries.ContainsKey("superdepot.json") && !entries.Keys.Any(k => k.StartsWith("score/", StringComparison.Ordinal)),
                 "row4 manifest stays at package root");
 
+            var downloaded = Path.Combine(root, "downloaded");
+            check((await Depot.DownloadAsync(store, Key, Version, downloaded)).IsValid, "row4 download full package");
+            var extracted = Directory.GetFiles(downloaded, "*", SearchOption.AllDirectories)
+                .Select(p => Path.GetRelativePath(downloaded, p).Replace('\\', '/'))
+                .OrderBy(p => p, StringComparer.Ordinal)
+                .ToArray();
+            check(extracted.SequenceEqual(files.Select(f => f.Path).OrderBy(p => p, StringComparer.Ordinal)) &&
+                  files.All(f => File.ReadAllBytes(Path.Combine(downloaded, f.Path.Replace('/', Path.DirectorySeparatorChar)))
+                      .SequenceEqual(f.Bytes)),
+                "row4 download matches every published path and byte");
+
             var destination = Path.Combine(root, "imported");
-            check((await Depot.DownloadAndImportAsync(store, Key, Version, destination)).IsValid, "row4 import");
+            check((await Depot.DownloadAndImportAsync(store, Key, Version, destination)).IsValid, "row4 lua import");
             var imported = Directory.GetFiles(destination, "*", SearchOption.AllDirectories)
                 .Select(p => Path.GetRelativePath(destination, p).Replace('\\', '/'))
                 .OrderBy(p => p, StringComparer.Ordinal)
@@ -185,8 +197,8 @@ static class PublishingTests
                   !indexFail.Objects.ContainsKey(PackageIdentity.IndexObject(Key, Version)),
                 "row4 index failure is incomplete");
             var orphan = Path.Combine(root, "orphan");
-            check(!(await Depot.DownloadAndImportAsync(indexFail, Key, Version, orphan)).IsValid &&
-                  !Directory.Exists(orphan), "row4 orphan package is not imported");
+            check(!(await Depot.DownloadAsync(indexFail, Key, Version, orphan)).IsValid &&
+                  !Directory.Exists(orphan), "row4 orphan package is not downloaded");
 
             var tamper = new MemoryStore();
             await Depot.RegisterAsync(tamper, Key, "lua-library");
@@ -196,7 +208,7 @@ static class PublishingTests
             mutated[mutated.Length / 2] ^= 0x5a;
             tamper.Objects[key] = mutated;
             var tainted = Path.Combine(root, "tainted");
-            var tampered = await Depot.DownloadAndImportAsync(tamper, Key, Version, tainted);
+            var tampered = await Depot.DownloadAsync(tamper, Key, Version, tainted);
             check(!tampered.IsValid && tampered.Errors.Single().Code == "DIGEST_MISMATCH" && !Directory.Exists(tainted),
                 "row4 tampered package writes nothing");
 
@@ -286,9 +298,11 @@ static class PublishingTests
             var readRoot = TempRoot();
             try
             {
-                var imported = await Depot.DownloadAndImportAsync(store, Key, Version, Path.Combine(readRoot, "out"));
-                check(imported.IsValid && File.ReadAllText(Path.Combine(readRoot, "out", "score/init.lua")) == "return 1\n",
-                    "row6 prefixed anonymous import");
+                var imported = await Depot.DownloadAsync(store, Key, Version, Path.Combine(readRoot, "out"));
+                check(imported.IsValid &&
+                      File.ReadAllText(Path.Combine(readRoot, "out", "src/lua/score/init.lua")) == "return 1\n" &&
+                      File.Exists(Path.Combine(readRoot, "out", "superdepot.json")),
+                    "row6 prefixed anonymous download");
             }
             finally { Directory.Delete(readRoot, true); }
         }
@@ -339,7 +353,7 @@ static class PublishingTests
         try
         {
             var target = Path.Combine(root, "legacy");
-            var imported = await Depot.DownloadAndImportAsync(store, Key, Version, target);
+            var imported = await Depot.DownloadAsync(store, Key, Version, target);
             check(imported.Errors.Single().Code == "INDEX_MISSING" && !Directory.Exists(target) &&
                   store.Objects["packages/" + Key].SequenceEqual(legacy),
                 "old versionless objects are not a version index");
@@ -419,8 +433,9 @@ static class PublishingTests
         try
         {
             var target = Path.Combine(root, "hist");
-            check((await Depot.DownloadAndImportAsync(store, Key, "1.0.0", target)).IsValid &&
-                  File.ReadAllText(Path.Combine(target, "score/init.lua")) == "return 1\n",
+            check((await Depot.DownloadAsync(store, Key, "1.0.0", target)).IsValid &&
+                  File.ReadAllText(Path.Combine(target, "src/lua/score/init.lua")) == "return 1\n" &&
+                  File.Exists(Path.Combine(target, "superdepot.json")),
                 "row7 historical get after unregister");
         }
         finally { Directory.Delete(root, true); }

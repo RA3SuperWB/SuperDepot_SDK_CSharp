@@ -146,10 +146,12 @@ static class R2Tests
                 try
                 {
                     var target = Path.Combine(root, "out");
-                    var pulled = await Depot.DownloadAndImportAsync(store, "demo/score", "1.2.1", target);
-                    check(pulled.IsValid && File.Exists(Path.Combine(target, "core/main.lua")),
-                        "authorized pull import");
-                    check(File.ReadAllText(Path.Combine(target, "core/main.lua"))
+                    var pulled = await Depot.DownloadAsync(store, "demo/score", "1.2.1", target);
+                    check(pulled.IsValid &&
+                          File.Exists(Path.Combine(target, "superdepot.json")) &&
+                          File.Exists(Path.Combine(target, "src/lua/core/main.lua")),
+                        "authorized pull download");
+                    check(File.ReadAllText(Path.Combine(target, "src/lua/core/main.lua"))
                         .Contains("version = 2", StringComparison.Ordinal), "pulled updated content");
                 }
                 finally { Directory.Delete(root, true); }
