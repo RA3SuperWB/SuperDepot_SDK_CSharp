@@ -31,8 +31,17 @@ public static class Depot
         var snapshot = package.ToArray();
         var result = Validate(snapshot);
         if (!result.IsValid) return result;
-        var digest = Convert.ToHexString(SHA256.HashData(snapshot));
-        await store.UploadAsync(key, snapshot, token);
+        byte[] stored;
+        try
+        {
+            stored = PackageCodec.ToStoredPackage(snapshot);
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException or ArgumentException)
+        {
+            return Fail("INVALID_ARCHIVE", null, "无法用 LZMA 打包");
+        }
+        var digest = Convert.ToHexString(SHA256.HashData(stored));
+        await store.UploadAsync(key, stored, token);
         await store.UpdateIndexAsync(key, digest, token);
         return result;
     }
@@ -61,7 +70,8 @@ public static class Depot
         string? current = null;
         try
         {
-            using var zip = new ZipArchive(new MemoryStream(package, false));
+            var zipBytes = PackageCodec.OpenZip(package);
+            using var zip = new ZipArchive(new MemoryStream(zipBytes, false));
             var files = new Dictionary<string, byte[]>(StringComparer.Ordinal);
             var dirs = new HashSet<string>(StringComparer.Ordinal);
             var seen = new HashSet<string>(StringComparer.Ordinal);

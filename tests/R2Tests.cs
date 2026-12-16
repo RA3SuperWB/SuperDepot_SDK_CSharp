@@ -130,13 +130,15 @@ static class R2Tests
                 check(rwObjects.ContainsKey("/demo-bucket/index/demo/score.sha256"), "index object written");
 
                 var digest = await store.TryReadDigestAsync("demo/score");
-                var expected = Convert.ToHexString(SHA256.HashData(package));
-                check(string.Equals(digest, expected, StringComparison.OrdinalIgnoreCase), "index digest matches");
+                var stored = rwObjects["/demo-bucket/packages/demo/score"];
+                var expected = Convert.ToHexString(SHA256.HashData(stored));
+                check(PackageCodec.IsHighRatio(stored) &&
+                    string.Equals(digest, expected, StringComparison.OrdinalIgnoreCase), "index digest matches stored lzma");
 
-                // Update (overwrite same key).
                 var updated = PackValid("return { version = 2 }");
                 check((await Depot.PublishAsync(store, "demo/score", updated)).IsValid, "authorized update");
-                check(rwObjects["/demo-bucket/packages/demo/score"].SequenceEqual(updated), "update overwrote package");
+                var storedV2 = rwObjects["/demo-bucket/packages/demo/score"];
+                check(PackageCodec.IsHighRatio(storedV2) && !storedV2.SequenceEqual(stored), "update overwrote package");
 
                 // Avoid Path.GetTempPath(): on macOS /tmp is a symlink and Import rejects reparse points.
                 var root = Directory.CreateDirectory(Path.Combine(Path.GetFullPath("."),
