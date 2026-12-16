@@ -7,6 +7,9 @@ public static class PackageIdentity
     public const string DefaultPublicBaseUrl = "https://superdepot-files.ra3superwb.com";
     public const string LuaLibrary = "lua-library";
 
+    /// <summary>Supported package types. CLI list-types and init share this list with SDK validation.</summary>
+    public static IReadOnlyList<string> SupportedTypes { get; } = new[] { LuaLibrary };
+
     public static bool IsKey(string? key)
     {
         if (string.IsNullOrEmpty(key) || key[0] == '/' || key[^1] == '/') return false;
@@ -39,7 +42,14 @@ public static class PackageIdentity
         return true;
     }
 
-    public static bool IsSupportedType(string? type) => type == LuaLibrary;
+    public static bool IsSupportedType(string? type)
+    {
+        if (string.IsNullOrEmpty(type)) return false;
+        foreach (var supported in SupportedTypes)
+            if (string.Equals(supported, type, StringComparison.Ordinal))
+                return true;
+        return false;
+    }
 
     public static bool IsPackagePath(string path)
     {

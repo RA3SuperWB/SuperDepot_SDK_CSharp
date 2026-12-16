@@ -65,6 +65,14 @@ public sealed record VersionListResult(
     string? Code,
     string? Message);
 
+public sealed record PackageInitResult(
+    bool Succeeded,
+    string? Code,
+    string? Field,
+    string Message,
+    string? ManifestPath = null,
+    IReadOnlyList<string>? ConfirmFields = null);
+
 public static class Depot
 {
     public const int MaxPackageBytes = 128 * 1024 * 1024;
@@ -79,6 +87,58 @@ public static class Depot
         return read.IsValid ? Validate(bytes) : read;
     }
 
+    /// <summary>Creates a package-root superdepot.json from a supported type. Does not overwrite.</summary>
+    public static PackageInitResult Init(string directory, string type)
+    {
+        if (string.IsNullOrWhiteSpace(directory))
+            return InitFail("INVALID_TARGET", "directory", "需要包根目录路径");
+        if (string.IsNullOrEmpty(type))
+            return InitFail("INVALID_TYPE", "type", "需要字符串类型");
+        if (!PackageIdentity.IsSupportedType(type))
+            return InitFail("UNSUPPORTED_TYPE", "type",
+                "不支持的类型: " + type + "。可用: " + string.Join(", ", PackageIdentity.SupportedTypes));
+
+        string root;
+        try
+        {
+            root = Path.GetFullPath(directory);
+        }
+        catch (Exception e) when (e is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return InitFail("INVALID_TARGET", "directory", e.Message);
+        }
+
+        if (File.Exists(root))
+            return InitFail("INVALID_TARGET", "directory", "路径已是文件，不能作为包根目录");
+
+        var manifestPath = Path.Combine(root, ManifestName);
+        if (File.Exists(manifestPath) || Directory.Exists(manifestPath))
+            return InitFail("ALREADY_EXISTS", ManifestName, "清单已存在，未覆盖");
+
+        if (!TryBuildInitManifest(type, root, out var json, out var confirm, out var buildError))
+            return buildError!;
+
+        try
+        {
+            Directory.CreateDirectory(root);
+            using var output = new FileStream(manifestPath, FileMode.CreateNew, FileAccess.Write);
+            var bytes = Encoding.UTF8.GetBytes(json);
+            output.Write(bytes);
+        }
+        catch (IOException e)
+        {
+            return InitFail("TARGET_ERROR", ManifestName, e.Message);
+        }
+        catch (UnauthorizedAccessException e)
+        {
+            return InitFail("TARGET_ERROR", ManifestName, e.Message);
+        }
+
+        return new PackageInitResult(true, null, null,
+            "已写入 " + manifestPath,
+            manifestPath, confirm);
+    }
+
     public static Task<OperationResult> RegisterAsync(IObjectStore store, string key, string type,
         CancellationToken token = default)
     {
@@ -91,6 +151,42 @@ public static class Depot
             return Task.FromResult(Fail("UNSUPPORTED_TYPE", "type", "暂仅支持 lua-library"));
         return RegisterCoreAsync(store, key, type, token);
     }
+
+    static bool TryBuildInitManifest(string type, string root, out string json,
+        out IReadOnlyList<string> confirm, out PackageInitResult? error)
+    {
+        json = "";
+        confirm = Array.Empty<string>();
+        error = null;
+        if (type == PackageIdentity.LuaLibrary)
+        {
+            var key = DefaultInitKey(root);
+            json = "{\"key\":\"" + key + "\",\"version\":\"0.1.0\",\"type\":\"lua-library\",\"luaDir\":\"src/lua\"}\n";
+            confirm = new[] { "key", "version", "luaDir" };
+            return true;
+        }
+        error = InitFail("UNSUPPORTED_TYPE", "type", "不支持的类型: " + type);
+        return false;
+    }
+
+    static string DefaultInitKey(string root)
+    {
+        var name = Path.GetFileName(root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+        if (string.IsNullOrEmpty(name)) name = "package";
+        var sanitized = new StringBuilder(name.Length);
+        foreach (var c in name)
+        {
+            var ok = c is >= 'A' and <= 'Z' or >= 'a' and <= 'z' or >= '0' and <= '9' or '.' or '_' or '-';
+            sanitized.Append(ok ? c : '-');
+        }
+        var leaf = sanitized.ToString().Trim('-');
+        if (leaf.Length == 0) leaf = "package";
+        var key = "local/" + leaf;
+        return PackageIdentity.IsKey(key) ? key : "example/package";
+    }
+
+    static PackageInitResult InitFail(string code, string? field, string message) =>
+        new(false, code, field, message);
 
     public static Task<OperationResult> PublishAsync(IObjectStore store, string key, byte[] package,
         string? version = null, CancellationToken token = default)

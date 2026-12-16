@@ -35,6 +35,26 @@ void Check(bool ok, string name)
 void Reject(byte[] bytes, string error) =>
     Check(Depot.Validate(bytes).Errors.Single().Code == error, error);
 
+Check(PackageIdentity.SupportedTypes.SequenceEqual(new[] { PackageIdentity.LuaLibrary }) &&
+      PackageIdentity.IsSupportedType("lua-library") && !PackageIdentity.IsSupportedType("wasm"),
+    "supported types list");
+var initRoot = Path.Combine(Path.GetTempPath(), "superdepot-init-" + Guid.NewGuid().ToString("N"), "demo-pkg");
+var inited = Depot.Init(initRoot, "lua-library");
+Check(inited.Succeeded && File.Exists(Path.Combine(initRoot, "superdepot.json")) &&
+      inited.ConfirmFields!.SequenceEqual(new[] { "key", "version", "luaDir" }) &&
+      File.ReadAllText(Path.Combine(initRoot, "superdepot.json")).Contains("\"type\":\"lua-library\"", StringComparison.Ordinal),
+    "init writes lua-library manifest");
+var initBytes = File.ReadAllBytes(Path.Combine(initRoot, "superdepot.json"));
+var again = Depot.Init(initRoot, "lua-library");
+Check(!again.Succeeded && again.Code == "ALREADY_EXISTS" &&
+      File.ReadAllBytes(Path.Combine(initRoot, "superdepot.json")).SequenceEqual(initBytes),
+    "init does not overwrite");
+Check(!Depot.Init(initRoot + "-x", "nope").Succeeded &&
+      Depot.Init(initRoot + "-x", "nope").Code == "UNSUPPORTED_TYPE" &&
+      !Directory.Exists(initRoot + "-x"),
+    "init rejects unknown type without writing");
+Directory.Delete(Path.GetDirectoryName(initRoot)!, true);
+
 var valid = Pack(manifest, code, "examples/demo.lua", "src/lua/test.LUA", "README.md");
 Check(Depot.Validate(valid).IsValid, "implicit directories");
 Reject(new byte[4], "INVALID_ARCHIVE");

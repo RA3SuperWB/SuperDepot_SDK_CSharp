@@ -43,6 +43,8 @@ await Depot.UnregisterAsync(store, "demo/score"); // 默认保留历史版本
 
 `PublishPathAsync` 接受目录、ZIP 或 SDPK。目录自身就是包根。清单里的 `key` 与 `version` 必须和发布目标一致，不会从文件名补值。`GetRegistrationAsync` 区分已注册、未注册与查询失败。`DownloadAsync` / `Extract` 保留完整包；`DownloadAndImportAsync` / `Import` 只写 Lua。
 
+`PackageIdentity.SupportedTypes` 是当前支持的包类型清单；`Depot.Init(directory, type)` 按类型生成包根 `superdepot.json`（默认字段需作者确认），未知类型拒绝，已有清单不覆盖。
+
 ### Cloudflare R2（显式凭证）
 
 凭证必须通过构造参数或 `R2Config` 传入。**SDK 不会读取环境变量**（含 `AWS_*` / `R2_*`）。
