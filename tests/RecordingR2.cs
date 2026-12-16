@@ -58,23 +58,42 @@ sealed class RecordingR2 : HttpMessageHandler
             return Bytes(HttpStatusCode.OK, data);
         }
 
+        if (request.Method == HttpMethod.Delete)
+        {
+            if (!write)
+                return Text(HttpStatusCode.InternalServerError, "write without write host");
+            if (string.IsNullOrEmpty(authorization) ||
+                !authorization.Contains("SignedHeaders=", StringComparison.Ordinal))
+                return Text(HttpStatusCode.BadRequest, "delete was not signed");
+            if (DenyAccessKey != null && authorization.Contains(DenyAccessKey, StringComparison.Ordinal))
+                return Text(HttpStatusCode.Forbidden, DenyBody);
+            if (!Objects.Remove(key))
+                return Text(HttpStatusCode.NotFound, "");
+            return Text(HttpStatusCode.NoContent, "");
+        }
+
         if (request.Method != HttpMethod.Put)
             return Text(HttpStatusCode.MethodNotAllowed, "");
         if (!write)
             return Text(HttpStatusCode.InternalServerError, "write without write host");
-        if (ifNone == null || !ifNone.Contains('*', StringComparison.Ordinal))
-            return Text(HttpStatusCode.BadRequest, "missing If-None-Match");
-        if (string.IsNullOrEmpty(authorization) ||
-            !authorization.Contains("SignedHeaders=", StringComparison.Ordinal) ||
-            !authorization.Contains("if-none-match", StringComparison.Ordinal))
+        bool createOnly = ifNone != null && ifNone.Contains('*', StringComparison.Ordinal);
+        if (createOnly &&
+            (string.IsNullOrEmpty(authorization) ||
+             !authorization.Contains("SignedHeaders=", StringComparison.Ordinal) ||
+             !authorization.Contains("if-none-match", StringComparison.Ordinal)))
             return Text(HttpStatusCode.BadRequest, "conditional header was not signed");
-        if (DenyAccessKey != null && authorization.Contains(DenyAccessKey, StringComparison.Ordinal))
+        if (!createOnly &&
+            (string.IsNullOrEmpty(authorization) ||
+             !authorization.Contains("SignedHeaders=", StringComparison.Ordinal) ||
+             authorization.Contains("if-none-match", StringComparison.Ordinal)))
+            return Text(HttpStatusCode.BadRequest, "overwrite put must be signed without If-None-Match");
+        if (DenyAccessKey != null && authorization!.Contains(DenyAccessKey, StringComparison.Ordinal))
             return Text(HttpStatusCode.Forbidden, DenyBody);
         if (FailPackageWrite && key.StartsWith("packages/", StringComparison.Ordinal))
             return Text(HttpStatusCode.InternalServerError, "package write failed");
         if (FailIndexWrite && key.StartsWith("index/", StringComparison.Ordinal))
             return Text(HttpStatusCode.InternalServerError, "index write failed");
-        if (Objects.ContainsKey(key))
+        if (createOnly && Objects.ContainsKey(key))
             return Text(HttpStatusCode.PreconditionFailed, "exists");
         Objects[key] = body.ToArray();
         return Text(HttpStatusCode.OK, "");

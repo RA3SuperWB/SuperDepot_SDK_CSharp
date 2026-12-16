@@ -19,9 +19,21 @@ public enum ObjectWriteStatus
 
 public sealed record ObjectWrite(ObjectWriteStatus Status, string? Detail);
 
+public enum ObjectDeleteStatus
+{
+    Deleted,
+    Missing,
+    Rejected,
+    Failed
+}
+
+public sealed record ObjectDelete(ObjectDeleteStatus Status, string? Detail);
+
 /// <summary>
-/// Versioned object storage. Reads and create-only writes share one key layout:
-/// <c>definitions/{key}.json</c>, <c>packages/{key}/{version}</c>, <c>index/{key}/{version}.sha256</c>.
+/// Versioned object storage. Reads and writes share one key layout:
+/// <c>definitions/{key}.json</c>, <c>packages/{key}/{version}</c>,
+/// <c>index/{key}/{version}.sha256</c>, <c>catalog/packages.json</c>,
+/// <c>catalog/versions/{key}.json</c>.
 /// </summary>
 public interface IObjectStore
 {
@@ -29,4 +41,10 @@ public interface IObjectStore
 
     /// <summary>Creates the object only when it is absent. Must not replace existing bytes.</summary>
     Task<ObjectWrite> CreateAsync(string objectKey, byte[] content, string mediaType, CancellationToken token = default);
+
+    /// <summary>Creates or replaces the object. Used for catalog documents.</summary>
+    Task<ObjectWrite> PutAsync(string objectKey, byte[] content, string mediaType, CancellationToken token = default);
+
+    /// <summary>Deletes the object when present.</summary>
+    Task<ObjectDelete> DeleteAsync(string objectKey, CancellationToken token = default);
 }

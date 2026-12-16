@@ -18,7 +18,7 @@ dotnet pack src/SuperDepot.csproj -c Release
 
 ### 本地或自定义存储
 
-实现 `IObjectStore`。对象只在不存在时创建，读取与写入使用同一套键。
+实现 `IObjectStore`。定义与版本包只在不存在时创建；目录对象可覆盖；注销可删除定义。
 
 ```csharp
 var package = File.ReadAllBytes("score.zip");
@@ -28,14 +28,18 @@ foreach (var error in check.Errors)
 
 await Depot.RegisterAsync(store, "demo/score", "lua-library");
 var published = await Depot.PublishAsync(store, "demo/score", package);
+var packages = await Depot.ListPackagesAsync(store);
+var versions = await Depot.ListVersionsAsync(store, "demo/score");
+var registration = await Depot.GetRegistrationAsync(store, "demo/score");
 if (published.Succeeded)
 {
     var result = await Depot.DownloadAndImportAsync(
         store, "demo/score", published.Version!, "map/scripts/score");
 }
+await Depot.UnregisterAsync(store, "demo/score"); // 默认保留历史版本
 ```
 
-`PublishPathAsync` 接受目录、ZIP 或 SDPK。目录自身就是包根。清单里的 `key` 与 `version` 必须和发布目标一致，不会从文件名补值。
+`PublishPathAsync` 接受目录、ZIP 或 SDPK。目录自身就是包根。清单里的 `key` 与 `version` 必须和发布目标一致，不会从文件名补值。`GetRegistrationAsync` 区分已注册、未注册与查询失败。
 
 ### Cloudflare R2（显式凭证）
 
@@ -66,8 +70,10 @@ await Depot.DownloadAndImportAsync(store, "demo/score", "1.2.0", "out");
 | `definitions/{key}.json` | 注册定义，只有 `key` 和 `type` |
 | `packages/{key}/{version}` | 固实 LZMA 包，魔数 `SDPK` |
 | `index/{key}/{version}.sha256` | 上述存储字节的 SHA-256 |
+| `catalog/packages.json` | 当前已注册包列表 |
+| `catalog/versions/{key}.json` | 某包已发布版本列表 |
 
-先写版本包，再写索引。两者都带 `If-None-Match: *`。索引写成功才算发布成功；索引失败时结果为未完成，缺少索引的包不能导入。同一版本再次发布不会覆盖。只有已有包逐字节相同且索引缺失时，重试才补写索引。
+先写版本包，再写索引，再更新版本目录。定义与版本对象带 `If-None-Match: *`；目录对象可覆盖写入。索引与目录都写成功才算发布成功；失败时结果为未完成，缺少索引的包不能导入。同一版本再次发布不会覆盖。只有已有包逐字节相同且索引缺失时，重试才补写索引。注销删除定义并更新包目录，默认保留历史版本。
 
 传入的 ZIP 会在发布时改写成 `SDPK`；已经是 `SDPK` 的字节保持不变。`validate` / `import` 两种都能读。异常消息经脱敏，不含密钥原文。
 

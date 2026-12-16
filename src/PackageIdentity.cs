@@ -56,6 +56,8 @@ public static class PackageIdentity
     public static string DefinitionObject(string key) => "definitions/" + key + ".json";
     public static string PackageObject(string key, string version) => "packages/" + key + "/" + version;
     public static string IndexObject(string key, string version) => "index/" + key + "/" + version + ".sha256";
+    public static string PackagesCatalogObject() => "catalog/packages.json";
+    public static string VersionsCatalogObject(string key) => "catalog/versions/" + key + ".json";
 
     public static byte[] DefinitionBytes(string key, string type) =>
         Encoding.UTF8.GetBytes("{\"key\":\"" + key + "\",\"type\":\"" + type + "\"}");

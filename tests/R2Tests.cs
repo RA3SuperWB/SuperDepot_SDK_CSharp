@@ -121,9 +121,14 @@ static class R2Tests
                 check(firstPuts.IndexOf("/demo-bucket/" + packageKey) >= 0 &&
                       firstPuts.IndexOf("/demo-bucket/" + packageKey) < firstPuts.IndexOf("/demo-bucket/" + indexKey),
                     "package put before index put");
-                check(rwHandler.Hits.Where(h => h.Method == "PUT").All(h =>
+                check(rwHandler.Hits.Where(h => h.Method == "PUT" &&
+                          !h.Uri.AbsolutePath.Contains("/catalog/", StringComparison.Ordinal)).All(h =>
                         h.IfNoneMatch != null && h.IfNoneMatch.Contains('*') &&
                         h.Authorization != null && h.Authorization.Contains("if-none-match", StringComparison.Ordinal)) &&
+                      rwHandler.Hits.Where(h => h.Method == "PUT" &&
+                          h.Uri.AbsolutePath.Contains("/catalog/", StringComparison.Ordinal)).All(h =>
+                        h.IfNoneMatch == null && h.Authorization != null &&
+                        !h.Authorization.Contains("if-none-match", StringComparison.Ordinal)) &&
                       !rwHandler.AuthOnGet && !rwHandler.GetOnWriteHost && !rwHandler.PutOnPublicHost,
                     "anonymous reads and conditional signed writes");
 

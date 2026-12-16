@@ -31,6 +31,40 @@ public record ValidationResult(IReadOnlyList<ValidationError> Errors)
     public bool IsValid => Errors.Count == 0;
 }
 
+public enum RegistrationStatus
+{
+    Registered,
+    NotRegistered,
+    Failed
+}
+
+public sealed record RegistrationResult(
+    RegistrationStatus Status,
+    string? Type,
+    string? Code,
+    string Message);
+
+public sealed record PackageListEntry(string Key, string Type);
+
+public enum CatalogQueryStatus
+{
+    Ok,
+    Failed
+}
+
+public sealed record PackageListResult(
+    CatalogQueryStatus Status,
+    IReadOnlyList<PackageListEntry> Packages,
+    string? Code,
+    string? Message);
+
+public sealed record VersionListResult(
+    CatalogQueryStatus Status,
+    string Key,
+    IReadOnlyList<string> Versions,
+    string? Code,
+    string? Message);
+
 public static class Depot
 {
     public const int MaxPackageBytes = 128 * 1024 * 1024;
@@ -76,6 +110,42 @@ public static class Depot
         var read = PackageInput.Read(path, out var bytes);
         if (!read.IsValid) return Task.FromResult(FromValidation(read));
         return PublishAsync(store, key, bytes, version, token);
+    }
+
+    public static Task<RegistrationResult> GetRegistrationAsync(IObjectStore store, string key,
+        CancellationToken token = default)
+    {
+        if (store is null) throw new ArgumentNullException(nameof(store));
+        if (!PackageIdentity.IsKey(key))
+            return Task.FromResult(new RegistrationResult(RegistrationStatus.Failed, null, "INVALID_KEY",
+                "包标识不合法"));
+        return GetRegistrationCoreAsync(store, key, token);
+    }
+
+    public static Task<PackageListResult> ListPackagesAsync(IObjectStore store,
+        CancellationToken token = default)
+    {
+        if (store is null) throw new ArgumentNullException(nameof(store));
+        return ListPackagesCoreAsync(store, token);
+    }
+
+    public static Task<VersionListResult> ListVersionsAsync(IObjectStore store, string key,
+        CancellationToken token = default)
+    {
+        if (store is null) throw new ArgumentNullException(nameof(store));
+        if (!PackageIdentity.IsKey(key))
+            return Task.FromResult(new VersionListResult(CatalogQueryStatus.Failed, key ?? "",
+                Array.Empty<string>(), "INVALID_KEY", "包标识不合法"));
+        return ListVersionsCoreAsync(store, key, token);
+    }
+
+    public static Task<OperationResult> UnregisterAsync(IObjectStore store, string key,
+        CancellationToken token = default)
+    {
+        if (store is null) throw new ArgumentNullException(nameof(store));
+        if (!PackageIdentity.IsKey(key))
+            return Task.FromResult(Fail("INVALID_KEY", "key", "包标识不合法"));
+        return UnregisterCoreAsync(store, key, token);
     }
 
     public static async Task<ValidationResult> DownloadAndImportAsync(IObjectStore store, string key,
@@ -167,13 +237,90 @@ public static class Depot
 
         var write = await store.CreateAsync(objectKey, PackageIdentity.DefinitionBytes(key, type),
             "application/json", token).ConfigureAwait(false);
-        if (write.Status == ObjectWriteStatus.Created)
-            return Ok("已注册");
         if (write.Status == ObjectWriteStatus.Exists)
             return Exists("ALREADY_REGISTERED", "key", "定义已存在，保留原定义");
         if (write.Status == ObjectWriteStatus.Rejected)
             return Fail(CredentialCode(write.Detail), "key", write.Detail ?? "写入被拒绝");
-        return Fail("DEFINITION_WRITE_FAILED", "key", write.Detail ?? "注册写入失败");
+        if (write.Status != ObjectWriteStatus.Created)
+            return Fail("DEFINITION_WRITE_FAILED", "key", write.Detail ?? "注册写入失败");
+
+        var catalog = await UpsertPackageCatalogAsync(store, key, type, remove: false, token)
+            .ConfigureAwait(false);
+        if (!catalog.Succeeded)
+            return catalog;
+        return Ok("已注册");
+    }
+
+    static async Task<RegistrationResult> GetRegistrationCoreAsync(IObjectStore store, string key,
+        CancellationToken token)
+    {
+        var current = await store.ReadAsync(PackageIdentity.DefinitionObject(key), token).ConfigureAwait(false);
+        if (current.Status == ObjectReadStatus.Failed)
+            return new RegistrationResult(RegistrationStatus.Failed, null, "DEFINITION_READ_FAILED",
+                ReadFailure("包定义", current.Detail));
+        if (current.Status == ObjectReadStatus.Missing)
+            return new RegistrationResult(RegistrationStatus.NotRegistered, null, "NOT_REGISTERED",
+                "未注册");
+        if (!TryReadDefinition(current.Bytes, out var registeredKey, out var registeredType, out var error) ||
+            !string.Equals(registeredKey, key, StringComparison.Ordinal))
+            return new RegistrationResult(RegistrationStatus.Failed, null, "DEFINITION_INVALID",
+                error ?? "包定义无效");
+        return new RegistrationResult(RegistrationStatus.Registered, registeredType, null, "已注册");
+    }
+
+    static async Task<PackageListResult> ListPackagesCoreAsync(IObjectStore store, CancellationToken token)
+    {
+        var read = await store.ReadAsync(PackageIdentity.PackagesCatalogObject(), token).ConfigureAwait(false);
+        if (read.Status == ObjectReadStatus.Failed)
+            return new PackageListResult(CatalogQueryStatus.Failed, Array.Empty<PackageListEntry>(),
+                "CATALOG_READ_FAILED", ReadFailure("包目录", read.Detail));
+        if (read.Status == ObjectReadStatus.Missing)
+            return new PackageListResult(CatalogQueryStatus.Ok, Array.Empty<PackageListEntry>(), null, null);
+        if (!TryParsePackageCatalog(read.Bytes, out var packages, out var error))
+            return new PackageListResult(CatalogQueryStatus.Failed, Array.Empty<PackageListEntry>(),
+                "CATALOG_INVALID", error);
+        return new PackageListResult(CatalogQueryStatus.Ok, packages, null, null);
+    }
+
+    static async Task<VersionListResult> ListVersionsCoreAsync(IObjectStore store, string key,
+        CancellationToken token)
+    {
+        var read = await store.ReadAsync(PackageIdentity.VersionsCatalogObject(key), token)
+            .ConfigureAwait(false);
+        if (read.Status == ObjectReadStatus.Failed)
+            return new VersionListResult(CatalogQueryStatus.Failed, key, Array.Empty<string>(),
+                "CATALOG_READ_FAILED", ReadFailure("版本目录", read.Detail));
+        if (read.Status == ObjectReadStatus.Missing)
+            return new VersionListResult(CatalogQueryStatus.Ok, key, Array.Empty<string>(), null, null);
+        if (!TryParseVersionCatalog(read.Bytes, key, out var versions, out var error))
+            return new VersionListResult(CatalogQueryStatus.Failed, key, Array.Empty<string>(),
+                "CATALOG_INVALID", error);
+        return new VersionListResult(CatalogQueryStatus.Ok, key, versions, null, null);
+    }
+
+    static async Task<OperationResult> UnregisterCoreAsync(IObjectStore store, string key,
+        CancellationToken token)
+    {
+        var objectKey = PackageIdentity.DefinitionObject(key);
+        var current = await store.ReadAsync(objectKey, token).ConfigureAwait(false);
+        if (current.Status == ObjectReadStatus.Failed)
+            return Fail("DEFINITION_READ_FAILED", "key", ReadFailure("包定义", current.Detail));
+        if (current.Status == ObjectReadStatus.Missing)
+            return Exists("NOT_REGISTERED", "key", "定义不存在，无需注销");
+
+        var deleted = await store.DeleteAsync(objectKey, token).ConfigureAwait(false);
+        if (deleted.Status == ObjectDeleteStatus.Missing)
+            return Exists("NOT_REGISTERED", "key", "定义不存在，无需注销");
+        if (deleted.Status == ObjectDeleteStatus.Rejected)
+            return Fail(CredentialCode(deleted.Detail), "key", deleted.Detail ?? "注销被拒绝");
+        if (deleted.Status != ObjectDeleteStatus.Deleted)
+            return Fail("DEFINITION_DELETE_FAILED", "key", deleted.Detail ?? "注销失败");
+
+        var catalog = await UpsertPackageCatalogAsync(store, key, type: null, remove: true, token)
+            .ConfigureAwait(false);
+        if (!catalog.Succeeded)
+            return catalog;
+        return Ok("已注销");
     }
 
     static async Task<OperationResult> PublishCoreAsync(IObjectStore store, string key, byte[] package,
@@ -240,16 +387,24 @@ public static class Depot
 
         var indexBody = Encoding.UTF8.GetBytes(digest + "\n");
         var indexWrite = await store.CreateAsync(indexKey, indexBody, "text/plain", token).ConfigureAwait(false);
-        if (indexWrite.Status == ObjectWriteStatus.Created)
-            return Ok("已发布", digest, info.Version);
         if (indexWrite.Status == ObjectWriteStatus.Exists)
         {
             var idx = await store.ReadAsync(indexKey, token).ConfigureAwait(false);
-            if (idx.Status == ObjectReadStatus.Found && DigestEquals(idx.Bytes, digest))
-                return Ok("已发布", digest, info.Version);
+            if (idx.Status != ObjectReadStatus.Found || !DigestEquals(idx.Bytes, digest))
+                return new OperationResult(OperationKind.Incomplete, "INDEX_WRITE_FAILED", "version",
+                    "发布未完成：索引写入失败，孤立包不可导入", digest, info.Version);
         }
-        return new OperationResult(OperationKind.Incomplete, "INDEX_WRITE_FAILED", "version",
-            "发布未完成：索引写入失败，孤立包不可导入", digest, info.Version);
+        else if (indexWrite.Status != ObjectWriteStatus.Created)
+        {
+            return new OperationResult(OperationKind.Incomplete, "INDEX_WRITE_FAILED", "version",
+                "发布未完成：索引写入失败，孤立包不可导入", digest, info.Version);
+        }
+
+        var versions = await UpsertVersionCatalogAsync(store, key, info.Version, token).ConfigureAwait(false);
+        if (!versions.Succeeded)
+            return new OperationResult(OperationKind.Incomplete, versions.Code, versions.Field,
+                versions.Message, digest, info.Version);
+        return Ok("已发布", digest, info.Version);
     }
 
     sealed record ManifestInfo(string Key, string Version, string Type, Dictionary<string, byte[]> Lua);
@@ -439,6 +594,232 @@ public static class Depot
     static string CredentialCode(string? detail) =>
         detail != null && detail.Contains("缺少写入凭证", StringComparison.Ordinal)
             ? "CREDENTIALS_MISSING" : "CREDENTIALS_REJECTED";
+
+    static async Task<OperationResult> UpsertPackageCatalogAsync(IObjectStore store, string key,
+        string? type, bool remove, CancellationToken token)
+    {
+        var objectKey = PackageIdentity.PackagesCatalogObject();
+        var read = await store.ReadAsync(objectKey, token).ConfigureAwait(false);
+        if (read.Status == ObjectReadStatus.Failed)
+            return Incomplete("PACKAGES_CATALOG_FAILED", "key", ReadFailure("包目录", read.Detail));
+
+        var entries = new List<PackageListEntry>();
+        if (read.Status == ObjectReadStatus.Found)
+        {
+            if (!TryParsePackageCatalog(read.Bytes, out var existing, out var error))
+                return Incomplete("PACKAGES_CATALOG_FAILED", "key", error);
+            entries.AddRange(existing);
+        }
+
+        entries.RemoveAll(e => string.Equals(e.Key, key, StringComparison.Ordinal));
+        if (!remove)
+        {
+            if (string.IsNullOrEmpty(type))
+                return Fail("INVALID_TYPE", "type", "需要字符串类型");
+            entries.Add(new PackageListEntry(key, type));
+        }
+        entries.Sort((a, b) => string.CompareOrdinal(a.Key, b.Key));
+
+        var body = EncodePackageCatalog(entries);
+        var write = await store.PutAsync(objectKey, body, "application/json", token).ConfigureAwait(false);
+        if (write.Status == ObjectWriteStatus.Rejected)
+            return Fail(CredentialCode(write.Detail), "key", write.Detail ?? "包目录写入被拒绝");
+        if (write.Status != ObjectWriteStatus.Created)
+            return Incomplete("PACKAGES_CATALOG_FAILED", "key", write.Detail ?? "包目录更新失败");
+        return Ok("目录已更新");
+    }
+
+    static async Task<OperationResult> UpsertVersionCatalogAsync(IObjectStore store, string key,
+        string version, CancellationToken token)
+    {
+        var objectKey = PackageIdentity.VersionsCatalogObject(key);
+        var read = await store.ReadAsync(objectKey, token).ConfigureAwait(false);
+        if (read.Status == ObjectReadStatus.Failed)
+            return Incomplete("VERSIONS_CATALOG_FAILED", "version", ReadFailure("版本目录", read.Detail));
+
+        var versions = new List<string>();
+        if (read.Status == ObjectReadStatus.Found)
+        {
+            if (!TryParseVersionCatalog(read.Bytes, key, out var existing, out var error))
+                return Incomplete("VERSIONS_CATALOG_FAILED", "version", error);
+            versions.AddRange(existing);
+        }
+        if (!versions.Contains(version, StringComparer.Ordinal))
+            versions.Add(version);
+        versions.Sort(CompareVersion);
+
+        var body = EncodeVersionCatalog(key, versions);
+        var write = await store.PutAsync(objectKey, body, "application/json", token).ConfigureAwait(false);
+        if (write.Status == ObjectWriteStatus.Rejected)
+            return Fail(CredentialCode(write.Detail), "version", write.Detail ?? "版本目录写入被拒绝");
+        if (write.Status != ObjectWriteStatus.Created)
+            return Incomplete("VERSIONS_CATALOG_FAILED", "version", write.Detail ?? "版本目录更新失败");
+        return Ok("版本目录已更新");
+    }
+
+    static bool TryParsePackageCatalog(byte[]? bytes, out IReadOnlyList<PackageListEntry> packages,
+        out string error)
+    {
+        packages = Array.Empty<PackageListEntry>();
+        error = "包目录无效";
+        if (bytes is null) return false;
+        try
+        {
+            using var doc = JsonDocument.Parse(bytes);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object ||
+                root.EnumerateObject().GroupBy(p => p.Name).Any(g => g.Count() > 1) ||
+                !root.TryGetProperty("packages", out var field) ||
+                field.ValueKind != JsonValueKind.Array ||
+                root.EnumerateObject().Count() != 1)
+            {
+                error = "包目录须为仅含 packages 数组的 JSON 对象";
+                return false;
+            }
+            var list = new List<PackageListEntry>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var item in field.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object ||
+                    item.EnumerateObject().GroupBy(p => p.Name).Any(g => g.Count() > 1) ||
+                    !item.TryGetProperty("key", out var keyField) ||
+                    keyField.ValueKind != JsonValueKind.String ||
+                    !item.TryGetProperty("type", out var typeField) ||
+                    typeField.ValueKind != JsonValueKind.String ||
+                    item.EnumerateObject().Count() != 2)
+                {
+                    error = "包目录项只能包含 key 和 type";
+                    return false;
+                }
+                var key = keyField.GetString()!;
+                var type = typeField.GetString()!;
+                if (!PackageIdentity.IsKey(key) || !PackageIdentity.IsSupportedType(type) || !seen.Add(key))
+                {
+                    error = "包目录含有非法或重复的包标识";
+                    return false;
+                }
+                list.Add(new PackageListEntry(key, type));
+            }
+            list.Sort((a, b) => string.CompareOrdinal(a.Key, b.Key));
+            packages = list;
+            error = "";
+            return true;
+        }
+        catch (JsonException)
+        {
+            error = "包目录不是合法 JSON";
+            return false;
+        }
+    }
+
+    static bool TryParseVersionCatalog(byte[]? bytes, string expectKey, out IReadOnlyList<string> versions,
+        out string error)
+    {
+        versions = Array.Empty<string>();
+        error = "版本目录无效";
+        if (bytes is null) return false;
+        try
+        {
+            using var doc = JsonDocument.Parse(bytes);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object ||
+                root.EnumerateObject().GroupBy(p => p.Name).Any(g => g.Count() > 1) ||
+                !root.TryGetProperty("key", out var keyField) ||
+                keyField.ValueKind != JsonValueKind.String ||
+                !root.TryGetProperty("versions", out var field) ||
+                field.ValueKind != JsonValueKind.Array ||
+                root.EnumerateObject().Count() != 2)
+            {
+                error = "版本目录须含 key 与 versions";
+                return false;
+            }
+            var key = keyField.GetString()!;
+            if (!string.Equals(key, expectKey, StringComparison.Ordinal))
+            {
+                error = "版本目录的包标识与查询目标不一致";
+                return false;
+            }
+            var list = new List<string>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var item in field.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.String)
+                {
+                    error = "版本目录中的版本必须是字符串";
+                    return false;
+                }
+                var version = item.GetString()!;
+                if (!PackageIdentity.IsVersion(version) || !seen.Add(version))
+                {
+                    error = "版本目录含有非法或重复的版本号";
+                    return false;
+                }
+                list.Add(version);
+            }
+            list.Sort(CompareVersion);
+            versions = list;
+            error = "";
+            return true;
+        }
+        catch (JsonException)
+        {
+            error = "版本目录不是合法 JSON";
+            return false;
+        }
+    }
+
+    static byte[] EncodePackageCatalog(IReadOnlyList<PackageListEntry> packages)
+    {
+        using var stream = new MemoryStream();
+        using (var writer = new Utf8JsonWriter(stream))
+        {
+            writer.WriteStartObject();
+            writer.WritePropertyName("packages");
+            writer.WriteStartArray();
+            foreach (var entry in packages)
+            {
+                writer.WriteStartObject();
+                writer.WriteString("key", entry.Key);
+                writer.WriteString("type", entry.Type);
+                writer.WriteEndObject();
+            }
+            writer.WriteEndArray();
+            writer.WriteEndObject();
+        }
+        return stream.ToArray();
+    }
+
+    static byte[] EncodeVersionCatalog(string key, IReadOnlyList<string> versions)
+    {
+        using var stream = new MemoryStream();
+        using (var writer = new Utf8JsonWriter(stream))
+        {
+            writer.WriteStartObject();
+            writer.WriteString("key", key);
+            writer.WritePropertyName("versions");
+            writer.WriteStartArray();
+            foreach (var version in versions)
+                writer.WriteStringValue(version);
+            writer.WriteEndArray();
+            writer.WriteEndObject();
+        }
+        return stream.ToArray();
+    }
+
+    static int CompareVersion(string left, string right)
+    {
+        var a = left.Split('.');
+        var b = right.Split('.');
+        for (int i = 0; i < 3; i++)
+        {
+            int cmp = int.Parse(a[i]).CompareTo(int.Parse(b[i]));
+            if (cmp != 0) return cmp;
+        }
+        return 0;
+    }
+
+    static OperationResult Incomplete(string code, string? field, string message) =>
+        new(OperationKind.Incomplete, code, field, message);
 
     static OperationResult Ok(string message, string? digest = null, string? version = null) =>
         new(OperationKind.Success, null, null, message, digest, version);

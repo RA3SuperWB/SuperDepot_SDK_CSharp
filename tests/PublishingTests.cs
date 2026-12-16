@@ -25,6 +25,7 @@ static class PublishingTests
         await InputsAndSymlink(check);
         await PublicReadAndCredentials(check);
         await OldLayoutIgnored(check);
+        await CatalogAndUnregister(check);
     }
 
     static async Task RejectBeforeWrite(Action<bool, string> check)
@@ -276,8 +277,11 @@ static class PublishingTests
                       !h.Uri.AbsolutePath.Contains("demo-bucket", StringComparison.Ordinal) &&
                       string.IsNullOrEmpty(h.Authorization)) &&
                   prefixed.Hits.Where(h => h.Method == "PUT").All(h =>
-                      h.Uri.Host == "r2.test.local" && h.Uri.AbsolutePath.Contains("/demo-bucket/", StringComparison.Ordinal) &&
-                      h.IfNoneMatch != null && h.IfNoneMatch.Contains('*')),
+                      h.Uri.Host == "r2.test.local" && h.Uri.AbsolutePath.Contains("/demo-bucket/", StringComparison.Ordinal)) &&
+                  prefixed.Hits.Where(h => h.Method == "PUT" && !h.Uri.AbsolutePath.Contains("/catalog/", StringComparison.Ordinal))
+                      .All(h => h.IfNoneMatch != null && h.IfNoneMatch.Contains('*')) &&
+                  prefixed.Hits.Where(h => h.Method == "PUT" && h.Uri.AbsolutePath.Contains("/catalog/", StringComparison.Ordinal))
+                      .All(h => h.IfNoneMatch == null),
                 "row6 anonymous prefixed reads and signed writes");
             var readRoot = TempRoot();
             try
@@ -349,6 +353,100 @@ static class PublishingTests
         check(bad.Code == "DEFINITION_INVALID" &&
               !mismatch.Attempts.Any(a => a.StartsWith("packages/", StringComparison.Ordinal)),
             "definition key mismatch stops before package write");
+    }
+
+    static async Task CatalogAndUnregister(Action<bool, string> check)
+    {
+        const string other = "demo/alpha";
+        var store = new MemoryStore();
+        var empty = await Depot.ListPackagesAsync(store);
+        check(empty.Status == CatalogQueryStatus.Ok && empty.Packages.Count == 0, "row7 empty package list");
+
+        store.FailCatalogRead = true;
+        var failedList = await Depot.ListPackagesAsync(store);
+        check(failedList.Status == CatalogQueryStatus.Failed && failedList.Code == "CATALOG_READ_FAILED",
+            "row7 package list read failure");
+        store.FailCatalogRead = false;
+
+        check((await Depot.RegisterAsync(store, Key, "lua-library")).Succeeded, "row7 register A");
+        check((await Depot.RegisterAsync(store, other, "lua-library")).Succeeded, "row7 register B");
+        var listed = await Depot.ListPackagesAsync(store);
+        check(listed.Status == CatalogQueryStatus.Ok &&
+              listed.Packages.Select(p => p.Key).SequenceEqual(new[] { other, Key }),
+            "row7 package list after register");
+
+        var registration = await Depot.GetRegistrationAsync(store, Key);
+        check(registration.Status == RegistrationStatus.Registered && registration.Type == "lua-library",
+            "row7 registration lookup");
+        store.FailDefinitionRead = true;
+        var lookupFail = await Depot.GetRegistrationAsync(store, Key);
+        check(lookupFail.Status == RegistrationStatus.Failed && lookupFail.Code == "DEFINITION_READ_FAILED",
+            "row7 registration query failure is not unregistered");
+        store.FailDefinitionRead = false;
+
+        check((await Depot.PublishAsync(store, Key, SampleZip(Manifest("1.0.0")))).Succeeded, "row7 publish 1.0.0");
+        check((await Depot.PublishAsync(store, Key, SampleZip(Manifest("1.0.1"), "return 2\n"))).Succeeded,
+            "row7 publish 1.0.1");
+        var versions = await Depot.ListVersionsAsync(store, Key);
+        check(versions.Status == CatalogQueryStatus.Ok &&
+              versions.Versions.SequenceEqual(new[] { "1.0.0", "1.0.1" }),
+            "row7 version list");
+
+        var packageKey = PackageIdentity.PackageObject(Key, "1.0.0");
+        var indexKey = PackageIdentity.IndexObject(Key, "1.0.0");
+        var packageBytes = store.Objects[packageKey].ToArray();
+        var indexBytes = store.Objects[indexKey].ToArray();
+        var versionCatalog = store.Objects[PackageIdentity.VersionsCatalogObject(Key)].ToArray();
+
+        check((await Depot.UnregisterAsync(store, Key)).Succeeded, "row7 unregister");
+        check(!store.Objects.ContainsKey(PackageIdentity.DefinitionObject(Key)), "row7 definition removed");
+        var after = await Depot.ListPackagesAsync(store);
+        check(after.Status == CatalogQueryStatus.Ok &&
+              after.Packages.Select(p => p.Key).SequenceEqual(new[] { other }),
+            "row7 package list drops unregistered key");
+        var versionsAfter = await Depot.ListVersionsAsync(store, Key);
+        check(versionsAfter.Status == CatalogQueryStatus.Ok &&
+              versionsAfter.Versions.SequenceEqual(new[] { "1.0.0", "1.0.1" }) &&
+              store.Objects[PackageIdentity.VersionsCatalogObject(Key)].SequenceEqual(versionCatalog) &&
+              store.Objects[packageKey].SequenceEqual(packageBytes) &&
+              store.Objects[indexKey].SequenceEqual(indexBytes),
+            "row7 history versions remain");
+        var missing = await Depot.GetRegistrationAsync(store, Key);
+        check(missing.Status == RegistrationStatus.NotRegistered && missing.Code == "NOT_REGISTERED",
+            "row7 unregistered lookup");
+
+        var root = TempRoot();
+        try
+        {
+            var target = Path.Combine(root, "hist");
+            check((await Depot.DownloadAndImportAsync(store, Key, "1.0.0", target)).IsValid &&
+                  File.ReadAllText(Path.Combine(target, "score/init.lua")) == "return 1\n",
+                "row7 historical get after unregister");
+        }
+        finally { Directory.Delete(root, true); }
+
+        check((await Depot.PublishAsync(store, Key, SampleZip(Manifest("1.0.2")))).Code == "NOT_REGISTERED",
+            "row7 publish after unregister requires register");
+        check((await Depot.RegisterAsync(store, Key, "lua-library")).Succeeded, "row7 re-register");
+        check((await Depot.PublishAsync(store, Key, SampleZip(Manifest("1.0.2"), "return 3\n"))).Succeeded,
+            "row7 publish after re-register");
+        check(store.Objects[packageKey].SequenceEqual(packageBytes), "row7 old version unchanged after re-register");
+
+        var again = await Depot.UnregisterAsync(store, Key);
+        check(again.Succeeded, "row7 second unregister path cleaned");
+        var duplicate = await Depot.UnregisterAsync(store, Key);
+        check(duplicate.AlreadyExists && duplicate.Code == "NOT_REGISTERED", "row7 duplicate unregister");
+
+        var denied = new RecordingR2();
+        denied.Objects[PackageIdentity.DefinitionObject(Key)] = PackageIdentity.DefinitionBytes(Key, "lua-library");
+        using (var remote = new R2PackageStore(null, denied, disposeHandler: false,
+                   publicBaseUrl: "https://files.test.local/"))
+        {
+            var noCred = await Depot.UnregisterAsync(remote, Key);
+            check(noCred.Code == "CREDENTIALS_MISSING" && denied.Hits.All(h => h.Method != "DELETE") &&
+                  denied.Objects.ContainsKey(PackageIdentity.DefinitionObject(Key)),
+                "row7 unregister without credentials");
+        }
     }
 
     static (string Path, byte[] Bytes)[] SampleFiles(string version = Version, string lua = "return 1\n") => new[]

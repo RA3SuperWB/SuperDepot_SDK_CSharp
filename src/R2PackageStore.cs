@@ -65,8 +65,47 @@ public sealed class R2PackageStore : IObjectStore, IDisposable
         }
     }
 
-    public async Task<ObjectWrite> CreateAsync(string objectKey, byte[] content, string mediaType,
-        CancellationToken token = default)
+    public Task<ObjectWrite> CreateAsync(string objectKey, byte[] content, string mediaType,
+        CancellationToken token = default) =>
+        WriteAsync(objectKey, content, mediaType, createOnly: true, token);
+
+    public Task<ObjectWrite> PutAsync(string objectKey, byte[] content, string mediaType,
+        CancellationToken token = default) =>
+        WriteAsync(objectKey, content, mediaType, createOnly: false, token);
+
+    public async Task<ObjectDelete> DeleteAsync(string objectKey, CancellationToken token = default)
+    {
+        if (_credentials is null)
+            return new ObjectDelete(ObjectDeleteStatus.Rejected, "缺少写入凭证");
+        EnsureObjectKey(objectKey);
+        var uri = BuildObjectUri(objectKey);
+        using var request = new HttpRequestMessage(HttpMethod.Delete, uri);
+        Sign(request, AwsSigV4.EmptyPayloadHash, ifNoneMatch: false);
+        try
+        {
+            using var response = await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token)
+                .ConfigureAwait(false);
+            if (response.IsSuccessStatusCode || response.StatusCode == HttpStatusCode.NoContent)
+                return new ObjectDelete(ObjectDeleteStatus.Deleted, null);
+            if (response.StatusCode == HttpStatusCode.NotFound)
+                return new ObjectDelete(ObjectDeleteStatus.Missing, null);
+            var detail = await DescribeAsync(response, "删除", write: true, token).ConfigureAwait(false);
+            if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+                return new ObjectDelete(ObjectDeleteStatus.Rejected, detail);
+            return new ObjectDelete(ObjectDeleteStatus.Failed, detail);
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        {
+            return new ObjectDelete(ObjectDeleteStatus.Failed, "删除超时");
+        }
+        catch (Exception ex) when (ex is HttpRequestException or IOException)
+        {
+            return new ObjectDelete(ObjectDeleteStatus.Failed, Safe(ex));
+        }
+    }
+
+    async Task<ObjectWrite> WriteAsync(string objectKey, byte[] content, string mediaType, bool createOnly,
+        CancellationToken token)
     {
         if (content is null) throw new ArgumentNullException(nameof(content));
         if (_credentials is null)
@@ -77,16 +116,17 @@ public sealed class R2PackageStore : IObjectStore, IDisposable
         request.Content = new ByteArrayContent(content);
         if (!string.IsNullOrWhiteSpace(mediaType))
             request.Content.Headers.ContentType = new MediaTypeHeaderValue(mediaType);
-        request.Headers.TryAddWithoutValidation("If-None-Match", "*");
+        if (createOnly)
+            request.Headers.TryAddWithoutValidation("If-None-Match", "*");
         var payloadHash = content.Length == 0 ? AwsSigV4.EmptyPayloadHash : AwsSigV4.HashHex(content);
-        Sign(request, payloadHash);
+        Sign(request, payloadHash, ifNoneMatch: createOnly);
         try
         {
             using var response = await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token)
                 .ConfigureAwait(false);
             if (response.IsSuccessStatusCode)
                 return new ObjectWrite(ObjectWriteStatus.Created, null);
-            if (response.StatusCode == HttpStatusCode.PreconditionFailed)
+            if (createOnly && response.StatusCode == HttpStatusCode.PreconditionFailed)
                 return new ObjectWrite(ObjectWriteStatus.Exists, null);
             var detail = await DescribeAsync(response, "写入", write: true, token).ConfigureAwait(false);
             if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
@@ -103,20 +143,22 @@ public sealed class R2PackageStore : IObjectStore, IDisposable
         }
     }
 
-    void Sign(HttpRequestMessage request, string payloadHash)
+    void Sign(HttpRequestMessage request, string payloadHash, bool ifNoneMatch)
     {
         var host = _credentials!.Endpoint.Authority;
         request.Headers.Host = host;
         var when = _clock();
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["host"] = host
+        };
+        if (ifNoneMatch)
+            headers["if-none-match"] = "*";
         var authorization = AwsSigV4.SignRequest(
             request.Method.Method,
             request.RequestUri!.AbsolutePath,
             "",
-            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-            {
-                ["host"] = host,
-                ["if-none-match"] = "*"
-            },
+            headers,
             payloadHash,
             _credentials.AccessKeyId,
             _credentials.SecretAccessKey,
