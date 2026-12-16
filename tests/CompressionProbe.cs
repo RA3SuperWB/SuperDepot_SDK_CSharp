@@ -40,7 +40,7 @@ static class CompressionProbe
         using (var zip = new ZipArchive(buffer, ZipArchiveMode.Create, true))
         {
             using (var writer = new StreamWriter(zip.CreateEntry("superdepot.json").Open()))
-                writer.Write("{\"type\":\"lua-library\",\"luaDir\":\"src/lua\"}");
+                writer.Write("{\"key\":\"demo/score\",\"version\":\"1.2.0\",\"type\":\"lua-library\",\"luaDir\":\"src/lua\"}");
             using (var writer = new StreamWriter(zip.CreateEntry("src/lua/core/main.lua").Open()))
                 writer.Write(lua);
         }

@@ -1,0 +1,62 @@
+using System.Text;
+
+namespace SuperDepot;
+
+public static class PackageIdentity
+{
+    public const string DefaultPublicBaseUrl = "https://superdepot-files.ra3superwb.com";
+    public const string LuaLibrary = "lua-library";
+
+    public static bool IsKey(string? key)
+    {
+        if (string.IsNullOrEmpty(key) || key[0] == '/' || key[^1] == '/') return false;
+        var parts = key.Split('/');
+        if (parts.Length == 0) return false;
+        foreach (var part in parts)
+        {
+            if (part.Length == 0 || part == "." || part.Contains("..", StringComparison.Ordinal))
+                return false;
+            foreach (var c in part)
+            {
+                var ok = c is >= 'A' and <= 'Z' or >= 'a' and <= 'z' or >= '0' and <= '9' or '.' or '_' or '-';
+                if (!ok) return false;
+            }
+        }
+        return true;
+    }
+
+    public static bool IsVersion(string? version)
+    {
+        if (string.IsNullOrEmpty(version)) return false;
+        var parts = version.Split('.');
+        if (parts.Length != 3) return false;
+        foreach (var part in parts)
+        {
+            if (part.Length == 0 || (part.Length > 1 && part[0] == '0')) return false;
+            foreach (var c in part)
+                if (c is < '0' or > '9') return false;
+        }
+        return true;
+    }
+
+    public static bool IsSupportedType(string? type) => type == LuaLibrary;
+
+    public static bool IsPackagePath(string path)
+    {
+        if (path.Length == 0) return false;
+        foreach (var part in path.Split('/'))
+        {
+            if (part is "" or "." or "..") return false;
+            if (part.IndexOf('\\') >= 0 || part.IndexOf(':') >= 0 || part.IndexOf('\0') >= 0)
+                return false;
+        }
+        return true;
+    }
+
+    public static string DefinitionObject(string key) => "definitions/" + key + ".json";
+    public static string PackageObject(string key, string version) => "packages/" + key + "/" + version;
+    public static string IndexObject(string key, string version) => "index/" + key + "/" + version + ".sha256";
+
+    public static byte[] DefinitionBytes(string key, string type) =>
+        Encoding.UTF8.GetBytes("{\"key\":\"" + key + "\",\"type\":\"" + type + "\"}");
+}

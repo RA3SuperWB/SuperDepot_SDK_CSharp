@@ -1,5 +1,4 @@
-using System.Collections.Concurrent;
-using System.Net;
+using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text;
 using SuperDepot;
@@ -8,14 +7,10 @@ static class R2Tests
 {
     public static async Task<int> RunAsync(Action<bool, string> check)
     {
-        int before = 0; // caller tracks via check side effects; we just run assertions
-
-        // Official AWS SigV4 GET Object vector (docs.aws.amazon.com).
         var auth = AwsSigV4.SignAwsGetObjectExample();
         check(auth.EndsWith("Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41",
             StringComparison.Ordinal), "sigv4 aws get vector");
 
-        // Missing credentials: FromConfig / constructor reject blanks; never touch env.
         Environment.SetEnvironmentVariable("AWS_ACCESS_KEY_ID", "from-env-access");
         Environment.SetEnvironmentVariable("AWS_SECRET_ACCESS_KEY", "from-env-secret-should-never-be-used");
         Environment.SetEnvironmentVariable("R2_ACCESS_KEY_ID", "from-env-r2");
@@ -48,106 +43,105 @@ static class R2Tests
                 check(ex.ParamName is "bucket" or "Bucket", "missing bucket rejected");
             }
 
-            // Wrong credentials → 403, message redacts secrets.
             var wrongSecret = "super-secret-value-WRONG-0001";
-            var wrong = await RunAgainstFakeAsync(
-                new R2Credentials("acct", "AKIA_WRONG", wrongSecret, "demo-bucket",
-                    endpoint: "https://r2.test.local/"),
-                async (store, _) =>
-                {
-                    try
-                    {
-                        await store.UploadAsync("demo/score", new byte[] { 1, 2, 3 });
-                        return "no-throw";
-                    }
-                    catch (InvalidOperationException ex)
-                    {
-                        return ex.Message;
-                    }
-                },
-                (req, body) =>
-                {
-                    // Always deny writes when Authorization credential is AKIA_WRONG.
-                    if (req.Headers.Authorization?.Parameter?.Contains("AKIA_WRONG", StringComparison.Ordinal) == true ||
-                        (req.Headers.TryGetValues("Authorization", out var vals) &&
-                         vals.Any(v => v.Contains("AKIA_WRONG", StringComparison.Ordinal))))
-                        return new FakeResponse(HttpStatusCode.Forbidden, "InvalidAccessKeyId " + wrongSecret);
-                    return new FakeResponse(HttpStatusCode.OK, "");
-                });
-            check(wrong.Contains("403", StringComparison.Ordinal) &&
-                  wrong.Contains("写权限", StringComparison.Ordinal) &&
-                  !wrong.Contains(wrongSecret, StringComparison.Ordinal),
-                "wrong credentials 403 redacted");
+            var wrongHandler = new RecordingR2
+            {
+                DenyAccessKey = "AKIA_WRONG",
+                DenyBody = "InvalidAccessKeyId " + wrongSecret
+            };
+            using (var wrongStore = Store(new R2Credentials("acct", "AKIA_WRONG", wrongSecret, "demo-bucket",
+                       endpoint: "https://r2.test.local/"), wrongHandler))
+            {
+                var denied = await wrongStore.CreateAsync("definitions/demo/score.json",
+                    Encoding.UTF8.GetBytes("{}"), "application/json");
+                check(denied.Status == ObjectWriteStatus.Rejected &&
+                      (denied.Detail ?? "").Contains("403", StringComparison.Ordinal) &&
+                      (denied.Detail ?? "").Contains("写权限", StringComparison.Ordinal) &&
+                      !(denied.Detail ?? "").Contains(wrongSecret, StringComparison.Ordinal),
+                    "wrong credentials 403 redacted");
+            }
 
-            // Read-only: GET ok, PUT denied.
+            var bare = new RecordingR2();
+            using (var noCreds = new R2PackageStore(null, bare, disposeHandler: true,
+                       publicBaseUrl: "https://files.test.local/"))
+            {
+                var missing = await noCreds.CreateAsync("definitions/demo/score.json",
+                    new byte[] { 1 }, "application/json");
+                check(missing.Status == ObjectWriteStatus.Rejected &&
+                      missing.Detail == "缺少写入凭证" && bare.PutCount == 0,
+                    "missing credentials send no write");
+            }
+
             var readOnlySecret = "readonly-secret-value-aaaa";
-            var objects = new ConcurrentDictionary<string, byte[]>(StringComparer.Ordinal);
-            objects["/demo-bucket/packages/demo/score"] = Encoding.UTF8.GetBytes("pkg");
-            objects["/demo-bucket/index/demo/score.sha256"] = Encoding.UTF8.GetBytes("ABC\n");
-            var readCreds = new R2Credentials("acct", "AKIA_RO", readOnlySecret, "demo-bucket",
-                endpoint: "https://r2.test.local/");
-            await RunAgainstFakeAsync(readCreds, async (store, _) =>
+            var readHandler = new RecordingR2
             {
-                var downloaded = await store.DownloadAsync("demo/score");
-                check(downloaded.SequenceEqual(Encoding.UTF8.GetBytes("pkg")), "readonly download ok");
-                try
-                {
-                    await store.UploadAsync("demo/score", Encoding.UTF8.GetBytes("new"));
-                    check(false, "readonly upload denied");
-                }
-                catch (InvalidOperationException ex)
-                {
-                    check(ex.Message.Contains("403", StringComparison.Ordinal) &&
-                          !ex.Message.Contains(readOnlySecret, StringComparison.Ordinal),
-                        "readonly upload denied");
-                }
-                return "";
-            }, (req, body) =>
+                DenyAccessKey = "AKIA_RO",
+                DenyBody = "AccessDenied secret=" + readOnlySecret
+            };
+            readHandler.Objects["packages/demo/score/1.2.0"] = Encoding.UTF8.GetBytes("pkg");
+            using (var readStore = Store(new R2Credentials("acct", "AKIA_RO", readOnlySecret, "demo-bucket",
+                       endpoint: "https://r2.test.local/"), readHandler))
             {
-                var path = req.RequestUri!.AbsolutePath;
-                if (req.Method == HttpMethod.Get)
-                {
-                    if (objects.TryGetValue(path, out var data))
-                        return new FakeResponse(HttpStatusCode.OK, data);
-                    return new FakeResponse(HttpStatusCode.NotFound, "");
-                }
-                if (req.Method == HttpMethod.Put)
-                    return new FakeResponse(HttpStatusCode.Forbidden, "AccessDenied secret=" + readOnlySecret);
-                return new FakeResponse(HttpStatusCode.MethodNotAllowed, "");
-            });
+                var downloaded = await readStore.ReadAsync("packages/demo/score/1.2.0");
+                check(downloaded.Status == ObjectReadStatus.Found &&
+                      downloaded.Bytes!.SequenceEqual(Encoding.UTF8.GetBytes("pkg")) &&
+                      !readHandler.AuthOnGet && !readHandler.GetOnWriteHost,
+                    "readonly anonymous download");
+                var upload = await readStore.CreateAsync("packages/demo/score/1.2.0",
+                    Encoding.UTF8.GetBytes("new"), "application/octet-stream");
+                check(upload.Status == ObjectWriteStatus.Rejected &&
+                      (upload.Detail ?? "").Contains("403", StringComparison.Ordinal) &&
+                      !(upload.Detail ?? "").Contains(readOnlySecret, StringComparison.Ordinal) &&
+                      readHandler.Objects["packages/demo/score/1.2.0"].AsSpan()
+                          .SequenceEqual(Encoding.UTF8.GetBytes("pkg")),
+                    "readonly upload denied and not overwritten");
+            }
 
-            // Authorized read/write + publish/update/pull through Depot.
             var rwSecret = "rw-secret-value-bbbbbbbb";
-            var rwObjects = new ConcurrentDictionary<string, byte[]>(StringComparer.Ordinal);
-            var rwCreds = new R2Credentials("acct", "AKIA_RW", rwSecret, "demo-bucket",
-                endpoint: "https://r2.test.local/", region: "auto");
+            var rwHandler = new RecordingR2();
             var package = PackValid();
-            await RunAgainstFakeAsync(rwCreds, async (store, _) =>
+            var updated = PackValid("1.2.1", "return { version = 2 }");
+            using (var store = Store(new R2Credentials("acct", "AKIA_RW", rwSecret, "demo-bucket",
+                       endpoint: "https://r2.test.local/", region: "auto"), rwHandler))
             {
+                check((await Depot.RegisterAsync(store, "demo/score", "lua-library")).Succeeded,
+                    "authorized register");
                 var published = await Depot.PublishAsync(store, "demo/score", package);
-                check(published.IsValid, "authorized publish");
-                check(rwObjects.ContainsKey("/demo-bucket/packages/demo/score"), "package object written");
-                check(rwObjects.ContainsKey("/demo-bucket/index/demo/score.sha256"), "index object written");
-
-                var digest = await store.TryReadDigestAsync("demo/score");
-                var stored = rwObjects["/demo-bucket/packages/demo/score"];
-                var expected = Convert.ToHexString(SHA256.HashData(stored));
+                check(published.Succeeded, "authorized publish");
+                var packageKey = PackageIdentity.PackageObject("demo/score", "1.2.0");
+                var indexKey = PackageIdentity.IndexObject("demo/score", "1.2.0");
+                check(rwHandler.Objects.ContainsKey(packageKey) && rwHandler.Objects.ContainsKey(indexKey),
+                    "versioned objects written");
+                var stored = rwHandler.Objects[packageKey];
                 check(PackageCodec.IsHighRatio(stored) &&
-                    string.Equals(digest, expected, StringComparison.OrdinalIgnoreCase), "index digest matches stored lzma");
+                      string.Equals(published.Digest, Convert.ToHexString(SHA256.HashData(stored)),
+                          StringComparison.OrdinalIgnoreCase),
+                    "index digest matches stored lzma");
+                var firstPuts = rwHandler.Hits.Where(h => h.Method == "PUT").Select(h => h.Uri.AbsolutePath).ToList();
+                check(firstPuts.IndexOf("/demo-bucket/" + packageKey) >= 0 &&
+                      firstPuts.IndexOf("/demo-bucket/" + packageKey) < firstPuts.IndexOf("/demo-bucket/" + indexKey),
+                    "package put before index put");
+                check(rwHandler.Hits.Where(h => h.Method == "PUT").All(h =>
+                        h.IfNoneMatch != null && h.IfNoneMatch.Contains('*') &&
+                        h.Authorization != null && h.Authorization.Contains("if-none-match", StringComparison.Ordinal)) &&
+                      !rwHandler.AuthOnGet && !rwHandler.GetOnWriteHost && !rwHandler.PutOnPublicHost,
+                    "anonymous reads and conditional signed writes");
 
-                var updated = PackValid("return { version = 2 }");
-                check((await Depot.PublishAsync(store, "demo/score", updated)).IsValid, "authorized update");
-                var storedV2 = rwObjects["/demo-bucket/packages/demo/score"];
-                check(PackageCodec.IsHighRatio(storedV2) && !storedV2.SequenceEqual(stored), "update overwrote package");
+                var again = await Depot.PublishAsync(store, "demo/score", updated.SequenceEqual(package) ? package : PackValid());
+                var storedAfter = rwHandler.Objects[packageKey].ToArray();
+                check(again.AlreadyExists && storedAfter.SequenceEqual(stored), "repeat publish does not overwrite");
 
-                // Avoid Path.GetTempPath(): on macOS /tmp is a symlink and Import rejects reparse points.
+                check((await Depot.PublishAsync(store, "demo/score", updated)).Succeeded, "publish next version");
+                check(rwHandler.Objects.ContainsKey(PackageIdentity.PackageObject("demo/score", "1.2.1")) &&
+                      rwHandler.Objects[packageKey].SequenceEqual(stored),
+                    "old version digest unchanged");
+
                 var root = Directory.CreateDirectory(Path.Combine(Path.GetFullPath("."),
                     "superdepot-r2-" + Guid.NewGuid().ToString("N"))).FullName;
                 try
                 {
                     var target = Path.Combine(root, "out");
-                    var newDigest = await store.TryReadDigestAsync("demo/score");
-                    var pulled = await Depot.DownloadAndImportAsync(store, "demo/score", target, newDigest);
+                    var pulled = await Depot.DownloadAndImportAsync(store, "demo/score", "1.2.1", target);
                     check(pulled.IsValid && File.Exists(Path.Combine(target, "core/main.lua")),
                         "authorized pull import");
                     check(File.ReadAllText(Path.Combine(target, "core/main.lua"))
@@ -155,33 +149,11 @@ static class R2Tests
                 }
                 finally { Directory.Delete(root, true); }
 
-                // Env vars present must not appear in Authorization.
-                check(!rwObjects.Keys.Any(k => k.Contains("from-env", StringComparison.Ordinal)),
-                    "no env leakage into object keys");
-                return "";
-            }, (req, body) =>
-            {
-                // Reject if Authorization somehow used env material.
-                if (req.Headers.TryGetValues("Authorization", out var vals) &&
-                    vals.Any(v => v.Contains("from-env", StringComparison.OrdinalIgnoreCase)))
-                    return new FakeResponse(HttpStatusCode.Forbidden, "used-env-credentials");
+                check(rwHandler.Hits.All(h => h.Authorization == null ||
+                      !h.Authorization.Contains("from-env", StringComparison.OrdinalIgnoreCase)),
+                    "no env leakage into authorization");
+            }
 
-                var path = req.RequestUri!.AbsolutePath;
-                if (req.Method == HttpMethod.Put)
-                {
-                    rwObjects[path] = body;
-                    return new FakeResponse(HttpStatusCode.OK, "");
-                }
-                if (req.Method == HttpMethod.Get)
-                {
-                    if (rwObjects.TryGetValue(path, out var data))
-                        return new FakeResponse(HttpStatusCode.OK, data);
-                    return new FakeResponse(HttpStatusCode.NotFound, "");
-                }
-                return new FakeResponse(HttpStatusCode.MethodNotAllowed, "");
-            });
-
-            // Redaction helper
             var leaked = SecretRedaction.Redact(
                 "secret=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY Authorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,SignedHeaders=host,Signature=abcd",
                 "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY");
@@ -197,59 +169,24 @@ static class R2Tests
             Environment.SetEnvironmentVariable("R2_SECRET_ACCESS_KEY", null);
         }
 
-        return before;
+        return 0;
     }
 
-    static byte[] PackValid(string lua = "return { version = 1 }")
+    static R2PackageStore Store(R2Credentials credentials, RecordingR2 handler) =>
+        new(credentials, handler, disposeHandler: false,
+            clock: () => new DateTimeOffset(2024, 1, 2, 3, 4, 5, TimeSpan.Zero),
+            publicBaseUrl: "https://files.test.local/");
+
+    static byte[] PackValid(string version = "1.2.0", string lua = "return { version = 1 }")
     {
         using var buffer = new MemoryStream();
         using (var zip = new System.IO.Compression.ZipArchive(buffer, System.IO.Compression.ZipArchiveMode.Create, true))
         {
             using (var w = new StreamWriter(zip.CreateEntry("superdepot.json").Open()))
-                w.Write("{\"type\":\"lua-library\",\"luaDir\":\"src/lua\"}");
+                w.Write("{\"key\":\"demo/score\",\"version\":\"" + version + "\",\"type\":\"lua-library\",\"luaDir\":\"src/lua\"}");
             using (var w = new StreamWriter(zip.CreateEntry("src/lua/core/main.lua").Open()))
                 w.Write(lua);
         }
         return buffer.ToArray();
-    }
-
-    static async Task<string> RunAgainstFakeAsync(
-        R2Credentials credentials,
-        Func<R2PackageStore, ConcurrentDictionary<string, byte[]>, Task<string>> body,
-        Func<HttpRequestMessage, byte[], FakeResponse> responder)
-    {
-        var handler = new FakeR2Handler(responder);
-        using var store = new R2PackageStore(credentials, handler, disposeHandler: true,
-            clock: () => new DateTimeOffset(2024, 1, 2, 3, 4, 5, TimeSpan.Zero));
-        return await body(store, new ConcurrentDictionary<string, byte[]>());
-    }
-
-    sealed record FakeResponse(HttpStatusCode Status, byte[] Body)
-    {
-        public FakeResponse(HttpStatusCode status, string text)
-            : this(status, Encoding.UTF8.GetBytes(text)) { }
-    }
-
-    sealed class FakeR2Handler : HttpMessageHandler
-    {
-        readonly Func<HttpRequestMessage, byte[], FakeResponse> _responder;
-
-        public FakeR2Handler(Func<HttpRequestMessage, byte[], FakeResponse> responder) =>
-            _responder = responder;
-
-        protected override async Task<HttpResponseMessage> SendAsync(
-            HttpRequestMessage request, CancellationToken cancellationToken)
-        {
-            byte[] body = Array.Empty<byte>();
-            if (request.Content != null)
-                body = await request.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
-            var fake = _responder(request, body);
-            var response = new HttpResponseMessage(fake.Status)
-            {
-                Content = new ByteArrayContent(fake.Body),
-                RequestMessage = request
-            };
-            return response;
-        }
     }
 }

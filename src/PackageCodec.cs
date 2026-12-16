@@ -57,6 +57,11 @@ public static class PackageCodec
             {
                 var created = output.CreateEntry(entry.FullName, CompressionLevel.NoCompression);
                 created.ExternalAttributes = entry.ExternalAttributes;
+                try { created.LastWriteTime = entry.LastWriteTime; }
+                catch (ArgumentOutOfRangeException)
+                {
+                    created.LastWriteTime = new DateTimeOffset(1980, 1, 1, 0, 0, 0, TimeSpan.Zero);
+                }
                 if (entry.FullName.EndsWith('/')) continue;
                 using var source = entry.Open();
                 using var target = created.Open();

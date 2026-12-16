@@ -1,8 +1,29 @@
 using System.IO.Compression;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 
 namespace SuperDepot;
+
+public enum OperationKind
+{
+    Success,
+    AlreadyExists,
+    Incomplete,
+    Failed
+}
+
+public sealed record OperationResult(
+    OperationKind Kind,
+    string? Code,
+    string? Field,
+    string Message,
+    string? Digest = null,
+    string? Version = null)
+{
+    public bool Succeeded => Kind == OperationKind.Success;
+    public bool AlreadyExists => Kind == OperationKind.AlreadyExists;
+}
 
 public record ValidationError(string Code, string? Path, string Reason);
 public record ValidationResult(IReadOnlyList<ValidationError> Errors)
@@ -10,62 +31,236 @@ public record ValidationResult(IReadOnlyList<ValidationError> Errors)
     public bool IsValid => Errors.Count == 0;
 }
 
-public interface IPackageStore
-{
-    Task<byte[]> DownloadAsync(string key, CancellationToken token = default);
-    Task UploadAsync(string key, byte[] package, CancellationToken token = default);
-    Task UpdateIndexAsync(string key, string sha256, CancellationToken token = default);
-}
-
 public static class Depot
 {
-    const string Manifest = "superdepot.json";
-    const int MaxBytes = 128 * 1024 * 1024;
+    public const int MaxPackageBytes = 128 * 1024 * 1024;
+    const string ManifestName = "superdepot.json";
 
     public static ValidationResult Validate(byte[] package, string? sha256 = null) =>
-        Inspect(package, sha256, out _);
+        Inspect(package, sha256, null, null, out _);
 
-    public static async Task<ValidationResult> PublishAsync(IPackageStore store, string key,
-        byte[] package, CancellationToken token = default)
+    public static ValidationResult ValidatePath(string path)
     {
-        var snapshot = package.ToArray();
-        var result = Validate(snapshot);
-        if (!result.IsValid) return result;
-        byte[] stored;
+        var read = PackageInput.Read(path, out var bytes);
+        return read.IsValid ? Validate(bytes) : read;
+    }
+
+    public static Task<OperationResult> RegisterAsync(IObjectStore store, string key, string type,
+        CancellationToken token = default)
+    {
+        if (store is null) throw new ArgumentNullException(nameof(store));
+        if (!PackageIdentity.IsKey(key))
+            return Task.FromResult(Fail("INVALID_KEY", "key", "包标识不合法"));
+        if (string.IsNullOrEmpty(type))
+            return Task.FromResult(Fail("INVALID_TYPE", "type", "需要字符串类型"));
+        if (!PackageIdentity.IsSupportedType(type))
+            return Task.FromResult(Fail("UNSUPPORTED_TYPE", "type", "暂仅支持 lua-library"));
+        return RegisterCoreAsync(store, key, type, token);
+    }
+
+    public static Task<OperationResult> PublishAsync(IObjectStore store, string key, byte[] package,
+        string? version = null, CancellationToken token = default)
+    {
+        if (store is null) throw new ArgumentNullException(nameof(store));
+        if (package is null) throw new ArgumentNullException(nameof(package));
+        if (!PackageIdentity.IsKey(key))
+            return Task.FromResult(Fail("INVALID_KEY", "key", "包标识不合法"));
+        if (version != null && !PackageIdentity.IsVersion(version))
+            return Task.FromResult(Fail("INVALID_VERSION", "version", "版本号须为三段无前导零的十进制整数"));
+        return PublishCoreAsync(store, key, package, version, token);
+    }
+
+    public static Task<OperationResult> PublishPathAsync(IObjectStore store, string key, string path,
+        string? version = null, CancellationToken token = default)
+    {
+        var read = PackageInput.Read(path, out var bytes);
+        if (!read.IsValid) return Task.FromResult(FromValidation(read));
+        return PublishAsync(store, key, bytes, version, token);
+    }
+
+    public static async Task<ValidationResult> DownloadAndImportAsync(IObjectStore store, string key,
+        string version, string destination, string? sha256 = null, CancellationToken token = default)
+    {
+        if (store is null) throw new ArgumentNullException(nameof(store));
+        if (!PackageIdentity.IsKey(key))
+            return FailValidation("INVALID_KEY", "key", "包标识不合法");
+        if (!PackageIdentity.IsVersion(version))
+            return FailValidation("INVALID_VERSION", "version", "版本号须为三段无前导零的十进制整数");
+
+        var index = await store.ReadAsync(PackageIdentity.IndexObject(key, version), token).ConfigureAwait(false);
+        if (index.Status == ObjectReadStatus.Missing)
+            return FailValidation("INDEX_MISSING", "version", "没有该版本的索引，不能导入");
+        if (index.Status != ObjectReadStatus.Found || !TryParseDigest(index.Bytes, out var digest))
+            return FailValidation(index.Status == ObjectReadStatus.Failed ? "INDEX_READ_FAILED" : "INDEX_INVALID",
+                "version", index.Status == ObjectReadStatus.Failed
+                    ? ReadFailure("版本索引", index.Detail) : "版本索引不是 SHA-256");
+
+        if (sha256 != null && !digest.Equals(sha256.Trim(), StringComparison.OrdinalIgnoreCase))
+            return FailValidation("DIGEST_MISMATCH", "version", "指定摘要与索引不符");
+
+        var package = await store.ReadAsync(PackageIdentity.PackageObject(key, version), token).ConfigureAwait(false);
+        if (package.Status == ObjectReadStatus.Missing)
+            return FailValidation("PACKAGE_MISSING", "version", "索引存在但缺少版本包");
+        if (package.Status != ObjectReadStatus.Found || package.Bytes is null)
+            return FailValidation("PACKAGE_READ_FAILED", "version", ReadFailure("版本包", package.Detail));
+
+        var actual = Convert.ToHexString(SHA256.HashData(package.Bytes));
+        if (!actual.Equals(digest, StringComparison.OrdinalIgnoreCase))
+            return FailValidation("DIGEST_MISMATCH", "version", "包的 SHA-256 与索引不符");
+        return Import(package.Bytes, destination, digest, key, version);
+    }
+
+    public static ValidationResult Import(byte[] package, string destination, string? sha256 = null,
+        string? key = null, string? version = null)
+    {
+        var result = Inspect(package.ToArray(), sha256, key, version, out var info);
+        if (!result.IsValid || info is null) return result;
+        string? stage = null;
+        string current = destination;
         try
         {
-            stored = PackageCodec.ToStoredPackage(snapshot);
+            var target = new DirectoryInfo(destination);
+            if (target.Parent is null || !target.Parent.Exists || target.Exists ||
+                File.Exists(target.FullName) || target.LinkTarget != null)
+                return FailValidation("INVALID_TARGET", destination, "请在已有目录下选择未占用的新目录");
+            for (var parent = target.Parent; parent != null; parent = parent.Parent)
+                if ((parent.Attributes & FileAttributes.ReparsePoint) != 0)
+                    return FailValidation("INVALID_TARGET", destination, "目标路径不能经过链接");
+
+            var temp = Path.Combine(target.Parent.FullName, ".superdepot-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(temp);
+            stage = temp;
+            foreach (var (path, bytes) in info.Lua)
+            {
+                current = path;
+                var file = Path.GetFullPath(path, stage);
+                if (!file.StartsWith(stage + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+                    return FailValidation("INVALID_TARGET", path, "路径越界");
+                Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+                using var output = new FileStream(file, FileMode.CreateNew, FileAccess.Write);
+                output.Write(bytes);
+            }
+            current = destination;
+            Directory.Move(stage, target.FullName);
+            stage = null;
+            return result;
         }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return FailValidation("TARGET_ERROR", current, e.Message);
+        }
+        finally
+        {
+            if (stage != null) Directory.Delete(stage, true);
+        }
+    }
+
+    static async Task<OperationResult> RegisterCoreAsync(IObjectStore store, string key, string type,
+        CancellationToken token)
+    {
+        var objectKey = PackageIdentity.DefinitionObject(key);
+        var current = await store.ReadAsync(objectKey, token).ConfigureAwait(false);
+        if (current.Status == ObjectReadStatus.Failed)
+            return Fail("DEFINITION_READ_FAILED", "key", ReadFailure("包定义", current.Detail));
+        if (current.Status == ObjectReadStatus.Found)
+            return Exists("ALREADY_REGISTERED", "key", "定义已存在，保留原定义");
+
+        var write = await store.CreateAsync(objectKey, PackageIdentity.DefinitionBytes(key, type),
+            "application/json", token).ConfigureAwait(false);
+        if (write.Status == ObjectWriteStatus.Created)
+            return Ok("已注册");
+        if (write.Status == ObjectWriteStatus.Exists)
+            return Exists("ALREADY_REGISTERED", "key", "定义已存在，保留原定义");
+        if (write.Status == ObjectWriteStatus.Rejected)
+            return Fail(CredentialCode(write.Detail), "key", write.Detail ?? "写入被拒绝");
+        return Fail("DEFINITION_WRITE_FAILED", "key", write.Detail ?? "注册写入失败");
+    }
+
+    static async Task<OperationResult> PublishCoreAsync(IObjectStore store, string key, byte[] package,
+        string? version, CancellationToken token)
+    {
+        var preview = Inspect(package, null, key, version, out _);
+        if (!preview.IsValid) return FromValidation(preview);
+
+        byte[] stored;
+        try { stored = PackageCodec.ToStoredPackage(package); }
         catch (Exception ex) when (ex is InvalidDataException or IOException or ArgumentException)
         {
             return Fail("INVALID_ARCHIVE", null, "无法用 LZMA 打包");
         }
+
+        var final = Inspect(stored, null, key, version, out var info);
+        if (!final.IsValid) return FromValidation(final);
+        if (info is null) return Fail("INVALID_MANIFEST", ManifestName, "清单无效");
+
+        var definition = await store.ReadAsync(PackageIdentity.DefinitionObject(key), token).ConfigureAwait(false);
+        if (definition.Status == ObjectReadStatus.Failed)
+            return Fail("DEFINITION_READ_FAILED", "key", ReadFailure("包定义", definition.Detail));
+        if (definition.Status == ObjectReadStatus.Missing)
+            return Fail("NOT_REGISTERED", "key", "请先注册该包");
+        if (!TryReadDefinition(definition.Bytes, out var registeredKey, out var registeredType, out var defError) ||
+            !string.Equals(registeredKey, key, StringComparison.Ordinal))
+            return Fail("DEFINITION_INVALID", "key", defError ?? "包定义与注册目标不一致");
+        if (!string.Equals(registeredType, info.Type, StringComparison.Ordinal))
+            return Fail("TYPE_MISMATCH", "type", "清单类型与注册类型不一致");
+
+        var packageKey = PackageIdentity.PackageObject(key, info.Version);
+        var indexKey = PackageIdentity.IndexObject(key, info.Version);
         var digest = Convert.ToHexString(SHA256.HashData(stored));
-        await store.UploadAsync(key, stored, token);
-        await store.UpdateIndexAsync(key, digest, token);
-        return result;
+
+        var index = await store.ReadAsync(indexKey, token).ConfigureAwait(false);
+        if (index.Status == ObjectReadStatus.Failed)
+            return Fail("INDEX_READ_FAILED", "version", ReadFailure("版本索引", index.Detail));
+        if (index.Status == ObjectReadStatus.Found)
+            return Exists("ALREADY_PUBLISHED", "version", "版本已发布，未覆盖", digest, info.Version);
+
+        var existing = await store.ReadAsync(packageKey, token).ConfigureAwait(false);
+        if (existing.Status == ObjectReadStatus.Failed)
+            return Fail("PACKAGE_READ_FAILED", "version", ReadFailure("版本包", existing.Detail));
+        if (existing.Status == ObjectReadStatus.Found)
+        {
+            if (!BytesEqual(existing.Bytes, stored))
+                return Fail("PACKAGE_CONFLICT", "version", "已有不同内容的版本包，未覆盖", digest, info.Version);
+        }
+        else
+        {
+            var created = await store.CreateAsync(packageKey, stored, "application/octet-stream", token)
+                .ConfigureAwait(false);
+            if (created.Status == ObjectWriteStatus.Rejected)
+                return Fail(CredentialCode(created.Detail), "version", created.Detail ?? "写入被拒绝", digest, info.Version);
+            if (created.Status == ObjectWriteStatus.Failed)
+                return Fail("PACKAGE_WRITE_FAILED", "version", created.Detail ?? "版本包写入失败", digest, info.Version);
+            if (created.Status == ObjectWriteStatus.Exists)
+            {
+                var again = await store.ReadAsync(packageKey, token).ConfigureAwait(false);
+                if (again.Status != ObjectReadStatus.Found || !BytesEqual(again.Bytes, stored))
+                    return Fail("PACKAGE_CONFLICT", "version", "已有不同内容的版本包，未覆盖", digest, info.Version);
+            }
+        }
+
+        var indexBody = Encoding.UTF8.GetBytes(digest + "\n");
+        var indexWrite = await store.CreateAsync(indexKey, indexBody, "text/plain", token).ConfigureAwait(false);
+        if (indexWrite.Status == ObjectWriteStatus.Created)
+            return Ok("已发布", digest, info.Version);
+        if (indexWrite.Status == ObjectWriteStatus.Exists)
+        {
+            var idx = await store.ReadAsync(indexKey, token).ConfigureAwait(false);
+            if (idx.Status == ObjectReadStatus.Found && DigestEquals(idx.Bytes, digest))
+                return Ok("已发布", digest, info.Version);
+        }
+        return new OperationResult(OperationKind.Incomplete, "INDEX_WRITE_FAILED", "version",
+            "发布未完成：索引写入失败，孤立包不可导入", digest, info.Version);
     }
 
-    public static async Task<ValidationResult> DownloadAndImportAsync(IPackageStore store,
-        string key, string destination, string? sha256 = null, CancellationToken token = default)
+    sealed record ManifestInfo(string Key, string Version, string Type, Dictionary<string, byte[]> Lua);
+
+    static ValidationResult Inspect(byte[] package, string? digest, string? expectKey, string? expectVersion,
+        out ManifestInfo? info)
     {
-        var package = await store.DownloadAsync(key, token);
-        token.ThrowIfCancellationRequested();
-        return Import(package, destination, sha256);
-    }
-
-    static ValidationResult Fail(string code, string? path, string reason) =>
-        new(new[] { new ValidationError(code, path, reason) });
-
-    static bool Safe(string path) => path.Split('/').All(part =>
-        part is not ("" or "." or "..") && part.IndexOfAny(new[] { '\\', ':', '\0' }) < 0);
-
-    static ValidationResult Inspect(byte[] package, string? digest, out Dictionary<string, byte[]> lua)
-    {
-        lua = new(StringComparer.Ordinal);
+        info = null;
         if (digest != null && !string.Equals(digest, Convert.ToHexString(SHA256.HashData(package)),
-            StringComparison.OrdinalIgnoreCase))
-            return Fail("DIGEST_MISMATCH", null, "包的 SHA-256 与索引不符");
+                StringComparison.OrdinalIgnoreCase))
+            return FailValidation("DIGEST_MISMATCH", null, "包的 SHA-256 与索引不符");
 
         string? current = null;
         try
@@ -75,23 +270,24 @@ public static class Depot
             var files = new Dictionary<string, byte[]>(StringComparer.Ordinal);
             var dirs = new HashSet<string>(StringComparer.Ordinal);
             var seen = new HashSet<string>(StringComparer.Ordinal);
-            int remaining = MaxBytes;
+            int remaining = MaxPackageBytes;
             foreach (var entry in zip.Entries)
             {
                 current = entry.FullName;
                 bool directory = current.EndsWith('/');
                 string path = directory ? current[..^1] : current;
-                if (!Safe(path)) return Fail("INVALID_PATH", current, "非法包内路径");
+                if (!PackageIdentity.IsPackagePath(path))
+                    return FailValidation("INVALID_PATH", current, "非法包内路径");
                 int kind = (entry.ExternalAttributes >> 16) & 0xf000;
                 if ((entry.ExternalAttributes & 0x400) != 0 ||
                     (kind != 0 && kind != (directory ? 0x4000 : 0x8000)))
-                    return Fail("INVALID_ENTRY", current, "禁止链接、特殊文件或类型不符的条目");
+                    return FailValidation("INVALID_ENTRY", current, "禁止链接、特殊文件或类型不符的条目");
                 if (!seen.Add(path) || (!directory && dirs.Contains(path)))
-                    return Fail("PATH_CONFLICT", path, "条目重复或文件与目录重名");
+                    return FailValidation("PATH_CONFLICT", path, "条目重复或文件与目录重名");
                 for (int i = path.IndexOf('/'); i >= 0; i = path.IndexOf('/', i + 1))
                 {
                     if (files.ContainsKey(path[..i]))
-                        return Fail("PATH_CONFLICT", path, "父路径是文件");
+                        return FailValidation("PATH_CONFLICT", path, "父路径是文件");
                     dirs.Add(path[..i]);
                 }
                 if (directory)
@@ -100,7 +296,7 @@ public static class Depot
                     continue;
                 }
                 if (entry.Length > remaining)
-                    return Fail("PACKAGE_TOO_LARGE", path, "解压总量超过 128 MiB");
+                    return FailValidation("PACKAGE_TOO_LARGE", path, "解压总量超过 128 MiB");
                 var data = new byte[(int)entry.Length];
                 remaining -= data.Length;
                 using var stream = entry.Open();
@@ -114,78 +310,153 @@ public static class Depot
                 files.Add(path, data);
             }
 
-            if (!files.TryGetValue(Manifest, out var json))
-                return Fail("MANIFEST_MISSING", Manifest, "缺少根清单");
+            if (!files.TryGetValue(ManifestName, out var json))
+                return FailValidation("MANIFEST_MISSING", ManifestName, "缺少根清单");
             using var doc = JsonDocument.Parse(json);
             var root = doc.RootElement;
             if (root.ValueKind != JsonValueKind.Object ||
                 root.EnumerateObject().GroupBy(p => p.Name).Any(g => g.Count() > 1))
-                return Fail("INVALID_MANIFEST", Manifest, "清单须为字段唯一的 JSON 对象");
-            if (!root.TryGetProperty("type", out var type) || type.ValueKind != JsonValueKind.String)
-                return Fail("INVALID_TYPE", "type", "需要字符串类型");
-            if (type.GetString() != "lua-library")
-                return Fail("UNSUPPORTED_TYPE", "type", "暂仅支持 lua-library");
+                return FailValidation("INVALID_MANIFEST", ManifestName, "清单须为字段唯一的 JSON 对象");
+
+            if (!root.TryGetProperty("key", out var keyField))
+                return FailValidation("INVALID_KEY", "key", "缺少包标识");
+            if (keyField.ValueKind != JsonValueKind.String)
+                return FailValidation("INVALID_KEY", "key", "包标识必须是字符串");
+            var keyText = keyField.GetString()!;
+            if (!PackageIdentity.IsKey(keyText))
+                return FailValidation("INVALID_KEY", "key", "包标识不合法");
+
+            if (!root.TryGetProperty("version", out var versionField))
+                return FailValidation("INVALID_VERSION", "version", "缺少版本号");
+            if (versionField.ValueKind != JsonValueKind.String)
+                return FailValidation("INVALID_VERSION", "version", "版本号必须是字符串");
+            var versionText = versionField.GetString()!;
+            if (!PackageIdentity.IsVersion(versionText))
+                return FailValidation("INVALID_VERSION", "version", "版本号须为三段无前导零的十进制整数");
+
+            if (!root.TryGetProperty("type", out var typeField))
+                return FailValidation("INVALID_TYPE", "type", "缺少类型");
+            if (typeField.ValueKind != JsonValueKind.String)
+                return FailValidation("INVALID_TYPE", "type", "需要字符串类型");
+            var typeText = typeField.GetString()!;
+            if (!PackageIdentity.IsSupportedType(typeText))
+                return FailValidation("UNSUPPORTED_TYPE", "type", "暂仅支持 lua-library");
+
+            if (expectKey != null && !string.Equals(expectKey, keyText, StringComparison.Ordinal))
+                return FailValidation("KEY_MISMATCH", "key", "清单包标识与目标不一致");
+            if (expectVersion != null && !string.Equals(expectVersion, versionText, StringComparison.Ordinal))
+                return FailValidation("VERSION_MISMATCH", "version", "清单版本与指定版本不一致");
+
             if (!root.TryGetProperty("luaDir", out var field) || field.ValueKind != JsonValueKind.String ||
-                !Safe(field.GetString()!))
-                return Fail("INVALID_LUA_DIR", "luaDir", "需要合法的包内相对目录");
+                !PackageIdentity.IsPackagePath(field.GetString()!))
+                return FailValidation("INVALID_LUA_DIR", "luaDir", "需要合法的包内相对目录");
             var dir = field.GetString()!;
             if (!dirs.Contains(dir))
-                return Fail("LUA_DIR_MISSING", dir, "目录不存在或指向文件");
+                return FailValidation("LUA_DIR_MISSING", dir, "目录不存在或指向文件");
+            var lua = new Dictionary<string, byte[]>(StringComparer.Ordinal);
             foreach (var (path, bytes) in files)
-                if (path.StartsWith(dir + "/", StringComparison.Ordinal) && path.EndsWith(".lua", StringComparison.Ordinal))
+                if (path.StartsWith(dir + "/", StringComparison.Ordinal) &&
+                    path.EndsWith(".lua", StringComparison.Ordinal))
                     lua.Add(path[(dir.Length + 1)..], bytes);
-            return lua.Count == 0 ? Fail("LUA_DIR_EMPTY", dir, "指定目录内没有可导入的 Lua 文件")
-                : new(Array.Empty<ValidationError>());
+            if (lua.Count == 0)
+                return FailValidation("LUA_DIR_EMPTY", dir, "指定目录内没有可导入的 Lua 文件");
+            info = new ManifestInfo(keyText, versionText, typeText, lua);
+            return new ValidationResult(Array.Empty<ValidationError>());
         }
-        catch (JsonException e) { return Fail("INVALID_MANIFEST", Manifest, e.Message); }
+        catch (JsonException e) { return FailValidation("INVALID_MANIFEST", ManifestName, e.Message); }
         catch (Exception e) when (e is InvalidDataException or IOException or NotSupportedException)
         {
-            return Fail("INVALID_ARCHIVE", current, e.Message);
+            return FailValidation("INVALID_ARCHIVE", current, e.Message);
         }
     }
 
-    public static ValidationResult Import(byte[] package, string destination, string? sha256 = null)
+    static bool TryReadDefinition(byte[]? bytes, out string key, out string type, out string error)
     {
-        var result = Inspect(package.ToArray(), sha256, out var lua);
-        if (!result.IsValid) return result;
-        string? stage = null;
-        string current = destination;
+        key = "";
+        type = "";
+        error = "包定义无效";
+        if (bytes is null || bytes.Length == 0) return false;
         try
         {
-            var target = new DirectoryInfo(destination);
-            if (target.Parent is null || !target.Parent.Exists || target.Exists ||
-                File.Exists(target.FullName) || target.LinkTarget != null)
-                return Fail("INVALID_TARGET", destination, "请在已有目录下选择未占用的新目录");
-            for (var parent = target.Parent; parent != null; parent = parent.Parent)
-                if ((parent.Attributes & FileAttributes.ReparsePoint) != 0)
-                    return Fail("INVALID_TARGET", destination, "目标路径不能经过链接");
-
-            // Use the destination volume's own case and Unicode comparison rules.
-            var temp = Path.Combine(target.Parent.FullName, ".superdepot-" + Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(temp);
-            stage = temp;
-            foreach (var (path, bytes) in lua)
+            using var doc = JsonDocument.Parse(bytes);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+                return false;
+            var props = root.EnumerateObject().ToList();
+            if (props.Count != 2 || props.Select(p => p.Name).Distinct(StringComparer.Ordinal).Count() != 2)
             {
-                current = path;
-                var file = Path.GetFullPath(path, stage);
-                if (!file.StartsWith(stage + Path.DirectorySeparatorChar, StringComparison.Ordinal))
-                    return Fail("INVALID_TARGET", path, "路径越界");
-                Directory.CreateDirectory(Path.GetDirectoryName(file)!);
-                using var output = new FileStream(file, FileMode.CreateNew, FileAccess.Write);
-                output.Write(bytes);
+                error = "包定义只能包含 key 和 type";
+                return false;
             }
-            current = destination;
-            Directory.Move(stage, target.FullName);
-            stage = null;
-            return result;
+            if (!root.TryGetProperty("key", out var keyField) || keyField.ValueKind != JsonValueKind.String ||
+                !root.TryGetProperty("type", out var typeField) || typeField.ValueKind != JsonValueKind.String)
+            {
+                error = "包定义的 key 和 type 必须是字符串";
+                return false;
+            }
+            key = keyField.GetString()!;
+            type = typeField.GetString()!;
+            if (!PackageIdentity.IsKey(key))
+            {
+                error = "包定义中的包标识不合法";
+                return false;
+            }
+            if (!PackageIdentity.IsSupportedType(type))
+            {
+                error = "包定义中的类型不受支持";
+                return false;
+            }
+            error = "";
+            return true;
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        catch (JsonException)
         {
-            return Fail("TARGET_ERROR", current, e.Message);
-        }
-        finally
-        {
-            if (stage != null) Directory.Delete(stage, true);
+            error = "包定义不是合法 JSON";
+            return false;
         }
     }
+
+    static bool TryParseDigest(byte[]? bytes, out string digest)
+    {
+        digest = "";
+        if (bytes is null) return false;
+        var text = Encoding.UTF8.GetString(bytes).Trim();
+        var line = text.Split('\r', '\n')[0].Trim();
+        if (line.Length != 64 || line.Any(c => !Uri.IsHexDigit(c))) return false;
+        digest = line;
+        return true;
+    }
+
+    static bool DigestEquals(byte[]? bytes, string digest) =>
+        TryParseDigest(bytes, out var parsed) && parsed.Equals(digest, StringComparison.OrdinalIgnoreCase);
+
+    static bool BytesEqual(byte[]? left, byte[] right) =>
+        left != null && left.AsSpan().SequenceEqual(right);
+
+    static string ReadFailure(string what, string? detail) =>
+        string.IsNullOrWhiteSpace(detail) ? "读取" + what + "失败" : "读取" + what + "失败：" + detail;
+
+    static string CredentialCode(string? detail) =>
+        detail != null && detail.Contains("缺少写入凭证", StringComparison.Ordinal)
+            ? "CREDENTIALS_MISSING" : "CREDENTIALS_REJECTED";
+
+    static OperationResult Ok(string message, string? digest = null, string? version = null) =>
+        new(OperationKind.Success, null, null, message, digest, version);
+
+    static OperationResult Exists(string code, string field, string message, string? digest = null,
+        string? version = null) =>
+        new(OperationKind.AlreadyExists, code, field, message, digest, version);
+
+    static OperationResult Fail(string code, string? field, string message, string? digest = null,
+        string? version = null) =>
+        new(OperationKind.Failed, code, field, message, digest, version);
+
+    static OperationResult FromValidation(ValidationResult result)
+    {
+        var error = result.Errors[0];
+        return Fail(error.Code, error.Path, error.Reason);
+    }
+
+    static ValidationResult FailValidation(string code, string? path, string reason) =>
+        new(new[] { new ValidationError(code, path, reason) });
 }
