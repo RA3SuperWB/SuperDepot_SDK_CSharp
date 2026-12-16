@@ -12,9 +12,9 @@ public record ValidationResult(IReadOnlyList<ValidationError> Errors)
 
 public interface IPackageStore
 {
-    Task<byte[]> DownloadAsync(string key, CancellationToken token);
-    Task UploadAsync(string key, byte[] package, CancellationToken token);
-    Task UpdateIndexAsync(string key, string sha256, CancellationToken token);
+    Task<byte[]> DownloadAsync(string key, CancellationToken token = default);
+    Task UploadAsync(string key, byte[] package, CancellationToken token = default);
+    Task UpdateIndexAsync(string key, string sha256, CancellationToken token = default);
 }
 
 public static class Depot

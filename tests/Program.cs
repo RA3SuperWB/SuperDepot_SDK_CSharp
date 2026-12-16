@@ -76,6 +76,8 @@ try
     Check(!Depot.Import(valid, target).IsValid, "no overwrite");
 }
 finally { Directory.Delete(root, true); }
+
+await R2Tests.RunAsync((ok, name) => Check(ok, name));
 Console.WriteLine($"{passed} passed");
 
 class Store : IPackageStore
