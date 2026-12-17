@@ -410,8 +410,12 @@ static class PublishingTests
 
         var packageKey = PackageIdentity.PackageObject(Key, "1.0.0");
         var indexKey = PackageIdentity.IndexObject(Key, "1.0.0");
+        var historyPackageKey = PackageIdentity.HistoryPackageObject(Key, "1.0.0");
+        var historyIndexKey = PackageIdentity.HistoryIndexObject(Key, "1.0.0");
         var packageBytes = store.Objects[packageKey].ToArray();
         var indexBytes = store.Objects[indexKey].ToArray();
+        var package101 = store.Objects[PackageIdentity.PackageObject(Key, "1.0.1")].ToArray();
+        var index101 = store.Objects[PackageIdentity.IndexObject(Key, "1.0.1")].ToArray();
         var versionCatalog = store.Objects[PackageIdentity.VersionsCatalogObject(Key)].ToArray();
 
         check((await Depot.UnregisterAsync(store, Key)).Succeeded, "row7 unregister");
@@ -424,9 +428,15 @@ static class PublishingTests
         check(versionsAfter.Status == CatalogQueryStatus.Ok &&
               versionsAfter.Versions.SequenceEqual(new[] { "1.0.0", "1.0.1" }) &&
               store.Objects[PackageIdentity.VersionsCatalogObject(Key)].SequenceEqual(versionCatalog) &&
-              store.Objects[packageKey].SequenceEqual(packageBytes) &&
-              store.Objects[indexKey].SequenceEqual(indexBytes),
-            "row7 history versions remain after unregister");
+              !store.Objects.ContainsKey(packageKey) &&
+              !store.Objects.ContainsKey(indexKey) &&
+              !store.Objects.ContainsKey(PackageIdentity.PackageObject(Key, "1.0.1")) &&
+              !store.Objects.ContainsKey(PackageIdentity.IndexObject(Key, "1.0.1")) &&
+              store.Objects[historyPackageKey].SequenceEqual(packageBytes) &&
+              store.Objects[historyIndexKey].SequenceEqual(indexBytes) &&
+              store.Objects[PackageIdentity.HistoryPackageObject(Key, "1.0.1")].SequenceEqual(package101) &&
+              store.Objects[PackageIdentity.HistoryIndexObject(Key, "1.0.1")].SequenceEqual(index101),
+            "row7 public objects sealed to history after unregister");
         var missing = await Depot.GetRegistrationAsync(store, Key);
         check(missing.Status == RegistrationStatus.NotRegistered && missing.Code == "NOT_REGISTERED",
             "row7 unregistered lookup");
@@ -445,6 +455,11 @@ static class PublishingTests
         check((await Depot.PublishAsync(store, Key, SampleZip(Manifest("1.0.2")))).Code == "NOT_REGISTERED",
             "row7 publish after unregister requires register");
         check((await Depot.RegisterAsync(store, Key, "lua-library")).Succeeded, "row7 re-register");
+        check(store.Objects[packageKey].SequenceEqual(packageBytes) &&
+              store.Objects[indexKey].SequenceEqual(indexBytes) &&
+              !store.Objects.ContainsKey(historyPackageKey) &&
+              !store.Objects.ContainsKey(historyIndexKey),
+            "row7 re-register restores sealed public objects");
         check((await Depot.PublishAsync(store, Key, SampleZip(Manifest("1.0.2"), "return 3\n"))).Succeeded,
             "row7 publish after re-register");
         check(store.Objects[packageKey].SequenceEqual(packageBytes), "row7 old version unchanged after re-register");

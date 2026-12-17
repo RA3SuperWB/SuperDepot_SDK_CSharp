@@ -33,7 +33,9 @@ public sealed record ObjectDelete(ObjectDeleteStatus Status, string? Detail);
 /// Versioned object storage. Reads and writes share one key layout:
 /// <c>definitions/{key}.json</c>, <c>packages/{key}/{version}</c>,
 /// <c>index/{key}/{version}.sha256</c>, <c>catalog/packages.json</c>,
-/// <c>catalog/versions/{key}.json</c>.
+/// <c>catalog/versions/{key}.json</c>, plus sealed
+/// <c>history/packages/{key}/{version}</c> and
+/// <c>history/index/{key}/{version}.sha256</c> after unregister.
 /// </summary>
 public interface IObjectStore
 {

@@ -69,6 +69,14 @@ public static class PackageIdentity
     public static string PackagesCatalogObject() => "catalog/packages.json";
     public static string VersionsCatalogObject(string key) => "catalog/versions/" + key + ".json";
 
+    /// <summary>Sealed package bytes after unregister. Not part of the public download layout.</summary>
+    public static string HistoryPackageObject(string key, string version) =>
+        "history/packages/" + key + "/" + version;
+
+    /// <summary>Sealed index bytes after unregister. Not part of the public download layout.</summary>
+    public static string HistoryIndexObject(string key, string version) =>
+        "history/index/" + key + "/" + version + ".sha256";
+
     public static byte[] DefinitionBytes(string key, string type) =>
         Encoding.UTF8.GetBytes("{\"key\":\"" + key + "\",\"type\":\"" + type + "\"}");
 }

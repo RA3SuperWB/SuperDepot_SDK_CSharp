@@ -40,7 +40,14 @@ public sealed class R2PackageStore : IObjectStore, IDisposable
     public async Task<ObjectRead> ReadAsync(string objectKey, CancellationToken token = default)
     {
         EnsureObjectKey(objectKey);
-        using var request = new HttpRequestMessage(HttpMethod.Get, PublicUri(objectKey));
+        // history/* is sealed storage: prefer signed read when credentials exist so public edges
+        // can block anonymous access to that prefix without breaking re-register restore.
+        var signedHistory = _credentials != null &&
+                            objectKey.StartsWith("history/", StringComparison.Ordinal);
+        using var request = new HttpRequestMessage(HttpMethod.Get,
+            signedHistory ? BuildObjectUri(objectKey) : PublicUri(objectKey));
+        if (signedHistory)
+            Sign(request, AwsSigV4.EmptyPayloadHash, ifNoneMatch: false);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
         timeout.CancelAfter(_publicReadTimeout);
         try
@@ -51,7 +58,7 @@ public sealed class R2PackageStore : IObjectStore, IDisposable
                 return new ObjectRead(ObjectReadStatus.Missing, null, null);
             if (!response.IsSuccessStatusCode)
                 return new ObjectRead(ObjectReadStatus.Failed, null,
-                    await DescribeAsync(response, "读取", write: false, token).ConfigureAwait(false));
+                    await DescribeAsync(response, "读取", write: signedHistory, token).ConfigureAwait(false));
             var bytes = await response.Content.ReadAsByteArrayAsync(token).ConfigureAwait(false);
             return new ObjectRead(ObjectReadStatus.Found, bytes, null);
         }

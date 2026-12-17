@@ -18,7 +18,7 @@ dotnet pack src/SuperDepot.csproj -c Release
 
 ### 本地或自定义存储
 
-实现 `IObjectStore`。定义与版本包只在不存在时创建；目录对象可覆盖；注销可删除定义。
+实现 `IObjectStore`。定义与版本包只在不存在时创建；目录对象可覆盖；注销封存公开包/索引到 `history/` 后删除公开路径。
 
 ```csharp
 var package = File.ReadAllBytes("score.zip");
@@ -37,8 +37,8 @@ if (published.Succeeded)
     await Depot.DownloadAsync(store, "demo/score", null, "packages/score");
     await Depot.DownloadAndImportAsync(store, "demo/score", published.Version!, "map/scripts/score");
 }
-await Depot.RetractAsync(store, "demo/score", published.Version!); // 鉴权撤回指定版本
-await Depot.UnregisterAsync(store, "demo/score"); // 注销后不可再下载
+await Depot.RetractAsync(store, "demo/score", published.Version!); // 鉴权撤回指定版本（删除公开与封存对象）
+await Depot.UnregisterAsync(store, "demo/score"); // 封存公开包后不可再下载；重新注册可恢复
 ```
 
 `PublishPathAsync` 接受目录、ZIP 或 SDPK。目录自身就是包根。清单里的 `key` 与 `version` 必须和发布目标一致，不会从文件名补值。`GetRegistrationAsync` 区分已注册、未注册与查询失败。`DownloadAsync` / `Extract` 保留完整包；`DownloadAndImportAsync` / `Import` 只写 Lua。下载前须已注册；`latest` 按版本目录中有效版本的三段数字取最高值。
@@ -77,7 +77,7 @@ await Depot.DownloadAndImportAsync(store, "demo/score", "1.2.0", "out");
 | `catalog/packages.json` | 当前已注册包列表 |
 | `catalog/versions/{key}.json` | 某包已发布版本列表 |
 
-先写版本包，再写索引，再更新版本目录。定义与版本对象带 `If-None-Match: *`；目录对象可覆盖写入。索引与目录都写成功才算发布成功；失败时结果为未完成，缺少索引的包不能导入。同一版本再次发布不会覆盖。只有已有包逐字节相同且索引缺失时，重试才补写索引。注销删除定义并更新包目录，默认保留历史版本。
+先写版本包，再写索引，再更新版本目录。定义与版本对象带 `If-None-Match: *`；目录对象可覆盖写入。索引与目录都写成功才算发布成功；失败时结果为未完成，缺少索引的包不能导入。同一版本再次发布不会覆盖。只有已有包逐字节相同且索引缺失时，重试才补写索引。注销先把公开包/索引封存到 `history/` 再删除公开路径与定义，并更新包目录；默认不永久丢弃历史字节，重新注册时恢复。
 
 传入的 ZIP 会在发布时改写成 `SDPK`；已经是 `SDPK` 的字节保持不变。`validate` / `import` 两种都能读。异常消息经脱敏，不含密钥原文。
 

@@ -407,6 +407,10 @@ public static class Depot
         if (write.Status != ObjectWriteStatus.Created)
             return Fail("DEFINITION_WRITE_FAILED", "key", write.Detail ?? "注册写入失败");
 
+        var restored = await RestoreSealedVersionsAsync(store, key, token).ConfigureAwait(false);
+        if (!restored.Succeeded)
+            return restored;
+
         var catalog = await UpsertPackageCatalogAsync(store, key, type, remove: false, token)
             .ConfigureAwait(false);
         if (!catalog.Succeeded)
@@ -471,6 +475,10 @@ public static class Depot
         if (current.Status == ObjectReadStatus.Missing)
             return Exists("NOT_REGISTERED", "key", "定义不存在，无需注销");
 
+        var sealedVersions = await SealPublishedVersionsAsync(store, key, token).ConfigureAwait(false);
+        if (!sealedVersions.Succeeded)
+            return sealedVersions;
+
         var deleted = await store.DeleteAsync(objectKey, token).ConfigureAwait(false);
         if (deleted.Status == ObjectDeleteStatus.Missing)
             return Exists("NOT_REGISTERED", "key", "定义不存在，无需注销");
@@ -495,21 +503,153 @@ public static class Depot
         if (catalog.AlreadyExists)
             return catalog;
 
-        var indexKey = PackageIdentity.IndexObject(key, version);
-        var packageKey = PackageIdentity.PackageObject(key, version);
-        var indexDelete = await store.DeleteAsync(indexKey, token).ConfigureAwait(false);
-        if (indexDelete.Status == ObjectDeleteStatus.Rejected)
-            return Fail(CredentialCode(indexDelete.Detail), "version", indexDelete.Detail ?? "索引删除被拒绝");
-        if (indexDelete.Status is not (ObjectDeleteStatus.Deleted or ObjectDeleteStatus.Missing))
-            return Fail("INDEX_DELETE_FAILED", "version", indexDelete.Detail ?? "版本索引删除失败");
-
-        var packageDelete = await store.DeleteAsync(packageKey, token).ConfigureAwait(false);
-        if (packageDelete.Status == ObjectDeleteStatus.Rejected)
-            return Fail(CredentialCode(packageDelete.Detail), "version", packageDelete.Detail ?? "版本包删除被拒绝");
-        if (packageDelete.Status is not (ObjectDeleteStatus.Deleted or ObjectDeleteStatus.Missing))
-            return Fail("PACKAGE_DELETE_FAILED", "version", packageDelete.Detail ?? "版本包删除失败");
+        foreach (var objectKey in new[]
+                 {
+                     PackageIdentity.IndexObject(key, version),
+                     PackageIdentity.PackageObject(key, version),
+                     PackageIdentity.HistoryIndexObject(key, version),
+                     PackageIdentity.HistoryPackageObject(key, version)
+                 })
+        {
+            var deleted = await store.DeleteAsync(objectKey, token).ConfigureAwait(false);
+            if (deleted.Status == ObjectDeleteStatus.Rejected)
+                return Fail(CredentialCode(deleted.Detail), "version",
+                    deleted.Detail ?? "版本对象删除被拒绝");
+            if (deleted.Status is not (ObjectDeleteStatus.Deleted or ObjectDeleteStatus.Missing))
+                return Fail(objectKey.StartsWith("history/", StringComparison.Ordinal)
+                        ? (objectKey.Contains("/index/", StringComparison.Ordinal)
+                            ? "HISTORY_INDEX_DELETE_FAILED"
+                            : "HISTORY_PACKAGE_DELETE_FAILED")
+                        : (objectKey.StartsWith("index/", StringComparison.Ordinal)
+                            ? "INDEX_DELETE_FAILED"
+                            : "PACKAGE_DELETE_FAILED"),
+                    "version", deleted.Detail ?? "版本对象删除失败");
+        }
 
         return Ok("已撤回");
+    }
+
+    static async Task<OperationResult> SealPublishedVersionsAsync(IObjectStore store, string key,
+        CancellationToken token)
+    {
+        var listed = await ListVersionsCoreAsync(store, key, token).ConfigureAwait(false);
+        if (listed.Status != CatalogQueryStatus.Ok)
+            return Incomplete(listed.Code ?? "CATALOG_READ_FAILED", "version",
+                listed.Message ?? "版本目录读取失败，无法封存公开对象");
+
+        foreach (var version in listed.Versions)
+        {
+            var package = await SealObjectAsync(store,
+                PackageIdentity.PackageObject(key, version),
+                PackageIdentity.HistoryPackageObject(key, version),
+                "application/octet-stream",
+                "PACKAGE_SEAL_FAILED", "HISTORY_PACKAGE_WRITE_FAILED", token).ConfigureAwait(false);
+            if (!package.Succeeded) return package;
+
+            var index = await SealObjectAsync(store,
+                PackageIdentity.IndexObject(key, version),
+                PackageIdentity.HistoryIndexObject(key, version),
+                "text/plain",
+                "INDEX_SEAL_FAILED", "HISTORY_INDEX_WRITE_FAILED", token).ConfigureAwait(false);
+            if (!index.Succeeded) return index;
+        }
+
+        return Ok("已封存");
+    }
+
+    static async Task<OperationResult> RestoreSealedVersionsAsync(IObjectStore store, string key,
+        CancellationToken token)
+    {
+        var listed = await ListVersionsCoreAsync(store, key, token).ConfigureAwait(false);
+        if (listed.Status != CatalogQueryStatus.Ok)
+            return Incomplete(listed.Code ?? "CATALOG_READ_FAILED", "version",
+                listed.Message ?? "版本目录读取失败，无法恢复封存对象");
+
+        foreach (var version in listed.Versions)
+        {
+            var package = await RestoreObjectAsync(store,
+                PackageIdentity.HistoryPackageObject(key, version),
+                PackageIdentity.PackageObject(key, version),
+                "application/octet-stream",
+                "HISTORY_PACKAGE_READ_FAILED", "PACKAGE_RESTORE_FAILED", token).ConfigureAwait(false);
+            if (!package.Succeeded) return package;
+
+            var index = await RestoreObjectAsync(store,
+                PackageIdentity.HistoryIndexObject(key, version),
+                PackageIdentity.IndexObject(key, version),
+                "text/plain",
+                "HISTORY_INDEX_READ_FAILED", "INDEX_RESTORE_FAILED", token).ConfigureAwait(false);
+            if (!index.Succeeded) return index;
+        }
+
+        return Ok("已恢复");
+    }
+
+    static async Task<OperationResult> SealObjectAsync(IObjectStore store, string publicKey,
+        string historyKey, string mediaType, string sealCode, string historyCode,
+        CancellationToken token)
+    {
+        var read = await store.ReadAsync(publicKey, token).ConfigureAwait(false);
+        if (read.Status == ObjectReadStatus.Failed)
+            return Incomplete(sealCode, "version", ReadFailure("公开对象", read.Detail));
+        if (read.Status == ObjectReadStatus.Missing)
+            return Ok("已封存");
+
+        var put = await store.PutAsync(historyKey, read.Bytes!, mediaType, token).ConfigureAwait(false);
+        if (put.Status == ObjectWriteStatus.Rejected)
+            return Fail(CredentialCode(put.Detail), "version", put.Detail ?? "历史对象写入被拒绝");
+        if (put.Status != ObjectWriteStatus.Created)
+            return Incomplete(historyCode, "version", put.Detail ?? "历史对象写入失败");
+
+        var deleted = await store.DeleteAsync(publicKey, token).ConfigureAwait(false);
+        if (deleted.Status == ObjectDeleteStatus.Rejected)
+            return Fail(CredentialCode(deleted.Detail), "version", deleted.Detail ?? "公开对象删除被拒绝");
+        if (deleted.Status is not (ObjectDeleteStatus.Deleted or ObjectDeleteStatus.Missing))
+            return Incomplete(sealCode, "version", deleted.Detail ?? "公开对象删除失败");
+        return Ok("已封存");
+    }
+
+    static async Task<OperationResult> RestoreObjectAsync(IObjectStore store, string historyKey,
+        string publicKey, string mediaType, string historyCode, string restoreCode,
+        CancellationToken token)
+    {
+        var history = await store.ReadAsync(historyKey, token).ConfigureAwait(false);
+        if (history.Status == ObjectReadStatus.Failed)
+            return Incomplete(historyCode, "version", ReadFailure("历史对象", history.Detail));
+        if (history.Status == ObjectReadStatus.Missing)
+            return Ok("无需恢复");
+
+        var existing = await store.ReadAsync(publicKey, token).ConfigureAwait(false);
+        if (existing.Status == ObjectReadStatus.Failed)
+            return Incomplete(restoreCode, "version", ReadFailure("公开对象", existing.Detail));
+        var historyBytes = history.Bytes ?? Array.Empty<byte>();
+        if (existing.Status == ObjectReadStatus.Found)
+        {
+            if (!BytesEqual(existing.Bytes, historyBytes))
+                return Incomplete(restoreCode, "version", "公开对象已存在且与历史副本不一致");
+        }
+        else
+        {
+            var created = await store.CreateAsync(publicKey, historyBytes, mediaType, token)
+                .ConfigureAwait(false);
+            if (created.Status == ObjectWriteStatus.Rejected)
+                return Fail(CredentialCode(created.Detail), "version", created.Detail ?? "公开对象恢复被拒绝");
+            if (created.Status == ObjectWriteStatus.Exists)
+            {
+                var again = await store.ReadAsync(publicKey, token).ConfigureAwait(false);
+                if (again.Status != ObjectReadStatus.Found || !BytesEqual(again.Bytes, historyBytes))
+                    return Incomplete(restoreCode, "version", "公开对象已存在且与历史副本不一致");
+            }
+            else if (created.Status != ObjectWriteStatus.Created)
+                return Incomplete(restoreCode, "version", created.Detail ?? "公开对象恢复失败");
+        }
+
+        var deleted = await store.DeleteAsync(historyKey, token).ConfigureAwait(false);
+        if (deleted.Status == ObjectDeleteStatus.Rejected)
+            return Fail(CredentialCode(deleted.Detail), "version", deleted.Detail ?? "历史对象清理被拒绝");
+        if (deleted.Status is not (ObjectDeleteStatus.Deleted or ObjectDeleteStatus.Missing))
+            return Incomplete(historyCode, "version", deleted.Detail ?? "历史对象清理失败");
+        return Ok("已恢复");
     }
 
     static async Task<OperationResult> PublishCoreAsync(IObjectStore store, string key, byte[] package,
