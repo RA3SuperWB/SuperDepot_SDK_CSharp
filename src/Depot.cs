@@ -244,14 +244,26 @@ public static class Depot
         return UnregisterCoreAsync(store, key, token);
     }
 
-    /// <summary>Downloads a version and extracts every package-root file into a new directory.</summary>
-    public static Task<ValidationResult> DownloadAsync(IObjectStore store, string key, string version,
+    /// <summary>Retracts a published version: remove it from the version catalog and delete its objects.</summary>
+    public static Task<OperationResult> RetractAsync(IObjectStore store, string key, string version,
+        CancellationToken token = default)
+    {
+        if (store is null) throw new ArgumentNullException(nameof(store));
+        if (!PackageIdentity.IsKey(key))
+            return Task.FromResult(Fail("INVALID_KEY", "key", "包标识不合法"));
+        if (!PackageIdentity.IsVersion(version))
+            return Task.FromResult(Fail("INVALID_VERSION", "version", "撤回必须指定具体三段版本号"));
+        return RetractCoreAsync(store, key, version, token);
+    }
+
+    /// <summary>Downloads a version (or latest) and extracts every package-root file into a new directory.</summary>
+    public static Task<ValidationResult> DownloadAsync(IObjectStore store, string key, string? version,
         string destination, string? sha256 = null, CancellationToken token = default) =>
         DownloadThenAsync(store, key, version, destination, sha256, luaOnly: false, token);
 
-    /// <summary>Downloads a version and imports only the Lua files under luaDir.</summary>
+    /// <summary>Downloads a version (or latest) and imports only the Lua files under luaDir.</summary>
     public static Task<ValidationResult> DownloadAndImportAsync(IObjectStore store, string key,
-        string version, string destination, string? sha256 = null, CancellationToken token = default) =>
+        string? version, string destination, string? sha256 = null, CancellationToken token = default) =>
         DownloadThenAsync(store, key, version, destination, sha256, luaOnly: true, token);
 
     /// <summary>Extracts every package-root file into a new directory.</summary>
@@ -264,14 +276,30 @@ public static class Depot
         string? key = null, string? version = null) =>
         WritePackage(package, destination, sha256, key, version, luaOnly: true);
 
-    static async Task<ValidationResult> DownloadThenAsync(IObjectStore store, string key, string version,
+    static async Task<ValidationResult> DownloadThenAsync(IObjectStore store, string key, string? version,
         string destination, string? sha256, bool luaOnly, CancellationToken token)
     {
         if (store is null) throw new ArgumentNullException(nameof(store));
         if (!PackageIdentity.IsKey(key))
             return FailValidation("INVALID_KEY", "key", "包标识不合法");
-        if (!PackageIdentity.IsVersion(version))
-            return FailValidation("INVALID_VERSION", "version", "版本号须为三段无前导零的十进制整数");
+
+        var registration = await GetRegistrationCoreAsync(store, key, token).ConfigureAwait(false);
+        if (registration.Status == RegistrationStatus.Failed)
+            return FailValidation(registration.Code ?? "DEFINITION_READ_FAILED", "key", registration.Message);
+        if (registration.Status == RegistrationStatus.NotRegistered)
+            return FailValidation("NOT_REGISTERED", "key", "包未注册，不能下载");
+
+        var resolved = await ResolveDownloadVersionAsync(store, key, version, token).ConfigureAwait(false);
+        if (!resolved.Succeeded)
+            return FailValidation(resolved.Code!, resolved.Field, resolved.Message);
+        version = resolved.Version!;
+
+        var listed = await ListVersionsCoreAsync(store, key, token).ConfigureAwait(false);
+        if (listed.Status != CatalogQueryStatus.Ok)
+            return FailValidation(listed.Code ?? "CATALOG_READ_FAILED", "version",
+                listed.Message ?? "版本目录读取失败");
+        if (!listed.Versions.Contains(version, StringComparer.Ordinal))
+            return FailValidation("VERSION_UNAVAILABLE", "version", "该版本已撤回或不在版本目录中");
 
         var index = await store.ReadAsync(PackageIdentity.IndexObject(key, version), token).ConfigureAwait(false);
         if (index.Status == ObjectReadStatus.Missing)
@@ -294,6 +322,24 @@ public static class Depot
         if (!actual.Equals(digest, StringComparison.OrdinalIgnoreCase))
             return FailValidation("DIGEST_MISMATCH", "version", "包的 SHA-256 与索引不符");
         return WritePackage(package.Bytes, destination, digest, key, version, luaOnly);
+    }
+
+    static async Task<(bool Succeeded, string? Version, string? Code, string? Field, string Message)>
+        ResolveDownloadVersionAsync(IObjectStore store, string key, string? version, CancellationToken token)
+    {
+        if (string.IsNullOrEmpty(version) || version == "latest")
+        {
+            var listed = await ListVersionsCoreAsync(store, key, token).ConfigureAwait(false);
+            if (listed.Status != CatalogQueryStatus.Ok)
+                return (false, null, listed.Code ?? "CATALOG_READ_FAILED", "version",
+                    listed.Message ?? "版本目录读取失败");
+            if (listed.Versions.Count == 0)
+                return (false, null, "NO_VERSION", "version", "没有可用版本");
+            return (true, listed.Versions[^1], null, null, "");
+        }
+        if (!PackageIdentity.IsVersion(version))
+            return (false, null, "INVALID_VERSION", "version", "版本号须为三段无前导零的十进制整数或 latest");
+        return (true, version, null, null, "");
     }
 
     static ValidationResult WritePackage(byte[] package, string destination, string? sha256, string? key,
@@ -438,6 +484,32 @@ public static class Depot
         if (!catalog.Succeeded)
             return catalog;
         return Ok("已注销");
+    }
+
+    static async Task<OperationResult> RetractCoreAsync(IObjectStore store, string key, string version,
+        CancellationToken token)
+    {
+        var catalog = await RemoveVersionFromCatalogAsync(store, key, version, token).ConfigureAwait(false);
+        if (!catalog.Succeeded && !catalog.AlreadyExists)
+            return catalog;
+        if (catalog.AlreadyExists)
+            return catalog;
+
+        var indexKey = PackageIdentity.IndexObject(key, version);
+        var packageKey = PackageIdentity.PackageObject(key, version);
+        var indexDelete = await store.DeleteAsync(indexKey, token).ConfigureAwait(false);
+        if (indexDelete.Status == ObjectDeleteStatus.Rejected)
+            return Fail(CredentialCode(indexDelete.Detail), "version", indexDelete.Detail ?? "索引删除被拒绝");
+        if (indexDelete.Status is not (ObjectDeleteStatus.Deleted or ObjectDeleteStatus.Missing))
+            return Fail("INDEX_DELETE_FAILED", "version", indexDelete.Detail ?? "版本索引删除失败");
+
+        var packageDelete = await store.DeleteAsync(packageKey, token).ConfigureAwait(false);
+        if (packageDelete.Status == ObjectDeleteStatus.Rejected)
+            return Fail(CredentialCode(packageDelete.Detail), "version", packageDelete.Detail ?? "版本包删除被拒绝");
+        if (packageDelete.Status is not (ObjectDeleteStatus.Deleted or ObjectDeleteStatus.Missing))
+            return Fail("PACKAGE_DELETE_FAILED", "version", packageDelete.Detail ?? "版本包删除失败");
+
+        return Ok("已撤回");
     }
 
     static async Task<OperationResult> PublishCoreAsync(IObjectStore store, string key, byte[] package,
@@ -776,6 +848,32 @@ public static class Depot
             return Fail(CredentialCode(write.Detail), "version", write.Detail ?? "版本目录写入被拒绝");
         if (write.Status != ObjectWriteStatus.Created)
             return Incomplete("VERSIONS_CATALOG_FAILED", "version", write.Detail ?? "版本目录更新失败");
+        return Ok("版本目录已更新");
+    }
+
+    static async Task<OperationResult> RemoveVersionFromCatalogAsync(IObjectStore store, string key,
+        string version, CancellationToken token)
+    {
+        var objectKey = PackageIdentity.VersionsCatalogObject(key);
+        var read = await store.ReadAsync(objectKey, token).ConfigureAwait(false);
+        if (read.Status == ObjectReadStatus.Failed)
+            return Fail("VERSIONS_CATALOG_FAILED", "version", ReadFailure("版本目录", read.Detail));
+        if (read.Status == ObjectReadStatus.Missing)
+            return Exists("VERSION_NOT_PUBLISHED", "version", "版本不存在，无需撤回");
+
+        if (!TryParseVersionCatalog(read.Bytes, key, out var existing, out var error))
+            return Fail("VERSIONS_CATALOG_FAILED", "version", error);
+        var versions = existing.Where(v => !string.Equals(v, version, StringComparison.Ordinal)).ToList();
+        if (versions.Count == existing.Count)
+            return Exists("VERSION_NOT_PUBLISHED", "version", "版本不存在，无需撤回");
+        versions.Sort(CompareVersion);
+
+        var body = EncodeVersionCatalog(key, versions);
+        var write = await store.PutAsync(objectKey, body, "application/json", token).ConfigureAwait(false);
+        if (write.Status == ObjectWriteStatus.Rejected)
+            return Fail(CredentialCode(write.Detail), "version", write.Detail ?? "版本目录写入被拒绝");
+        if (write.Status != ObjectWriteStatus.Created)
+            return Fail("VERSIONS_CATALOG_FAILED", "version", write.Detail ?? "版本目录更新失败");
         return Ok("版本目录已更新");
     }
 

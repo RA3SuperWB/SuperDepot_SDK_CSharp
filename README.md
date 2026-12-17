@@ -33,15 +33,15 @@ var versions = await Depot.ListVersionsAsync(store, "demo/score");
 var registration = await Depot.GetRegistrationAsync(store, "demo/score");
 if (published.Succeeded)
 {
-    // 按包根完整解压
-    await Depot.DownloadAsync(store, "demo/score", published.Version!, "packages/score");
-    // 只导入 luaDir 下的 .lua
+    // 省略版本或传 "latest" 取当前有效最高版本
+    await Depot.DownloadAsync(store, "demo/score", null, "packages/score");
     await Depot.DownloadAndImportAsync(store, "demo/score", published.Version!, "map/scripts/score");
 }
-await Depot.UnregisterAsync(store, "demo/score"); // 默认保留历史版本
+await Depot.RetractAsync(store, "demo/score", published.Version!); // 鉴权撤回指定版本
+await Depot.UnregisterAsync(store, "demo/score"); // 注销后不可再下载
 ```
 
-`PublishPathAsync` 接受目录、ZIP 或 SDPK。目录自身就是包根。清单里的 `key` 与 `version` 必须和发布目标一致，不会从文件名补值。`GetRegistrationAsync` 区分已注册、未注册与查询失败。`DownloadAsync` / `Extract` 保留完整包；`DownloadAndImportAsync` / `Import` 只写 Lua。
+`PublishPathAsync` 接受目录、ZIP 或 SDPK。目录自身就是包根。清单里的 `key` 与 `version` 必须和发布目标一致，不会从文件名补值。`GetRegistrationAsync` 区分已注册、未注册与查询失败。`DownloadAsync` / `Extract` 保留完整包；`DownloadAndImportAsync` / `Import` 只写 Lua。下载前须已注册；`latest` 按版本目录中有效版本的三段数字取最高值。
 
 `PackageIdentity.SupportedTypes` 是当前支持的包类型清单；`Depot.Init(directory, type)` 按类型生成包根 `superdepot.json`（默认字段需作者确认），未知类型拒绝，已有清单不覆盖。
 

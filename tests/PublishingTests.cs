@@ -345,6 +345,7 @@ static class PublishingTests
     static async Task OldLayoutIgnored(Action<bool, string> check)
     {
         var store = new MemoryStore();
+        check((await Depot.RegisterAsync(store, Key, "lua-library")).Succeeded, "old layout register");
         var legacy = SampleZip(Manifest(Version));
         store.Objects["packages/" + Key] = legacy;
         store.Objects["index/" + Key + ".sha256"] = Encoding.UTF8.GetBytes(
@@ -354,7 +355,8 @@ static class PublishingTests
         {
             var target = Path.Combine(root, "legacy");
             var imported = await Depot.DownloadAsync(store, Key, Version, target);
-            check(imported.Errors.Single().Code == "INDEX_MISSING" && !Directory.Exists(target) &&
+            check(imported.Errors.Single().Code is "INDEX_MISSING" or "VERSION_UNAVAILABLE" &&
+                  !Directory.Exists(target) &&
                   store.Objects["packages/" + Key].SequenceEqual(legacy),
                 "old versionless objects are not a version index");
         }
@@ -424,7 +426,7 @@ static class PublishingTests
               store.Objects[PackageIdentity.VersionsCatalogObject(Key)].SequenceEqual(versionCatalog) &&
               store.Objects[packageKey].SequenceEqual(packageBytes) &&
               store.Objects[indexKey].SequenceEqual(indexBytes),
-            "row7 history versions remain");
+            "row7 history versions remain after unregister");
         var missing = await Depot.GetRegistrationAsync(store, Key);
         check(missing.Status == RegistrationStatus.NotRegistered && missing.Code == "NOT_REGISTERED",
             "row7 unregistered lookup");
@@ -432,11 +434,11 @@ static class PublishingTests
         var root = TempRoot();
         try
         {
-            var target = Path.Combine(root, "hist");
-            check((await Depot.DownloadAsync(store, Key, "1.0.0", target)).IsValid &&
-                  File.ReadAllText(Path.Combine(target, "src/lua/score/init.lua")) == "return 1\n" &&
-                  File.Exists(Path.Combine(target, "superdepot.json")),
-                "row7 historical get after unregister");
+            var blocked = Path.Combine(root, "blocked");
+            var blockedGet = await Depot.DownloadAsync(store, Key, "1.0.0", blocked);
+            check(!blockedGet.IsValid && blockedGet.Errors.Single().Code == "NOT_REGISTERED" &&
+                  !Directory.Exists(blocked),
+                "row7 download blocked after unregister");
         }
         finally { Directory.Delete(root, true); }
 
@@ -447,6 +449,47 @@ static class PublishingTests
             "row7 publish after re-register");
         check(store.Objects[packageKey].SequenceEqual(packageBytes), "row7 old version unchanged after re-register");
 
+        root = TempRoot();
+        try
+        {
+            var latestOut = Path.Combine(root, "latest");
+            check((await Depot.DownloadAsync(store, Key, null, latestOut)).IsValid &&
+                  File.ReadAllText(Path.Combine(latestOut, "src/lua/score/init.lua")) == "return 3\n",
+                "row7 latest defaults to highest version");
+            var latestWord = Path.Combine(root, "latest-word");
+            check((await Depot.DownloadAsync(store, Key, "latest", latestWord)).IsValid &&
+                  File.ReadAllText(Path.Combine(latestWord, "src/lua/score/init.lua")) == "return 3\n",
+                "row7 latest keyword");
+
+            check((await Depot.RetractAsync(store, Key, "1.0.2")).Succeeded, "row7 retract highest");
+            var afterRetract = await Depot.ListVersionsAsync(store, Key);
+            check(afterRetract.Versions.SequenceEqual(new[] { "1.0.0", "1.0.1" }) &&
+                  !store.Objects.ContainsKey(PackageIdentity.PackageObject(Key, "1.0.2")) &&
+                  !store.Objects.ContainsKey(PackageIdentity.IndexObject(Key, "1.0.2")),
+                "row7 retract removes catalog entry and objects");
+            var fallback = Path.Combine(root, "fallback");
+            check((await Depot.DownloadAsync(store, Key, "latest", fallback)).IsValid &&
+                  File.ReadAllText(Path.Combine(fallback, "src/lua/score/init.lua")) == "return 2\n",
+                "row7 latest falls back after retract");
+            var gone = Path.Combine(root, "gone");
+            check(!(await Depot.DownloadAsync(store, Key, "1.0.2", gone)).IsValid && !Directory.Exists(gone),
+                "row7 retracted version not downloadable");
+
+            check((await Depot.RetractAsync(store, Key, "1.0.1")).Succeeded, "row7 retract 1.0.1");
+            check((await Depot.RetractAsync(store, Key, "1.0.0")).Succeeded, "row7 retract 1.0.0");
+            var emptyVersions = await Depot.ListVersionsAsync(store, Key);
+            check(emptyVersions.Versions.Count == 0, "row7 all versions retracted");
+            var noVer = Path.Combine(root, "no-ver");
+            var noVerResult = await Depot.DownloadAsync(store, Key, "latest", noVer);
+            check(!noVerResult.IsValid && noVerResult.Errors.Single().Code == "NO_VERSION" &&
+                  !Directory.Exists(noVer),
+                "row7 latest fails with no versions");
+            var dupRetract = await Depot.RetractAsync(store, Key, "1.0.0");
+            check(dupRetract.AlreadyExists && dupRetract.Code == "VERSION_NOT_PUBLISHED",
+                "row7 duplicate retract");
+        }
+        finally { Directory.Delete(root, true); }
+
         var again = await Depot.UnregisterAsync(store, Key);
         check(again.Succeeded, "row7 second unregister path cleaned");
         var duplicate = await Depot.UnregisterAsync(store, Key);
@@ -454,6 +497,8 @@ static class PublishingTests
 
         var denied = new RecordingR2();
         denied.Objects[PackageIdentity.DefinitionObject(Key)] = PackageIdentity.DefinitionBytes(Key, "lua-library");
+        denied.Objects[PackageIdentity.VersionsCatalogObject(Key)] =
+            Encoding.UTF8.GetBytes("{\"key\":\"demo/score\",\"versions\":[\"1.0.0\"]}");
         using (var remote = new R2PackageStore(null, denied, disposeHandler: false,
                    publicBaseUrl: "https://files.test.local/"))
         {
@@ -461,6 +506,10 @@ static class PublishingTests
             check(noCred.Code == "CREDENTIALS_MISSING" && denied.Hits.All(h => h.Method != "DELETE") &&
                   denied.Objects.ContainsKey(PackageIdentity.DefinitionObject(Key)),
                 "row7 unregister without credentials");
+            var noCredRetract = await Depot.RetractAsync(remote, Key, "1.0.0");
+            check(noCredRetract.Code == "CREDENTIALS_MISSING" &&
+                  denied.Hits.All(h => h.Method != "DELETE" && h.Method != "PUT"),
+                "row7 retract without credentials is rejected");
         }
     }
 
